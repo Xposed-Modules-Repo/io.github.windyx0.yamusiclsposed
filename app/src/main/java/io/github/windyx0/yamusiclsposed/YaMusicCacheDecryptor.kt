@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Environment
 import com.mpatric.mp3agic.ID3v24Tag
 import com.mpatric.mp3agic.Mp3File
+import io.github.windyx0.yamusiclsposed.anticensor.AntiCensorCatalog
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -311,6 +312,28 @@ object YaMusicCacheDecryptor {
         }
     }
 
+    private fun detectPlainAudioCodec(file: File): String? {
+        return try {
+            val header = ByteArray(12)
+            val read = FileInputStream(file).use { it.read(header) }
+            if (read < 4) return null
+            val b0 = header[0].toInt() and 0xFF
+            val b1 = header[1].toInt() and 0xFF
+            val b2 = header[2].toInt() and 0xFF
+            val b3 = header[3].toInt() and 0xFF
+            when {
+                b0 == 0x49 && b1 == 0x44 && b2 == 0x33 -> "mp3" // ID3
+                b0 == 0xFF && (b1 and 0xE0) == 0xE0 -> "mp3" // MPEG frame sync
+                b0 == 0x66 && b1 == 0x4C && b2 == 0x61 && b3 == 0x43 -> "flac" // fLaC
+                read >= 8 && header[4].toInt() == 0x66 && header[5].toInt() == 0x74 &&
+                    header[6].toInt() == 0x79 && header[7].toInt() == 0x70 -> "m4a" // ftyp
+                else -> null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun decryptAndExportTrackGroup(
         context: Context,
         group: CachedTrackGroup,
@@ -322,13 +345,25 @@ object YaMusicCacheDecryptor {
             return DecryptResult(false, "Нет фрагментов кэша для трека")
         }
 
-        // 1. Fetch decryption key from API
+        val sortedChunks = group.chunks.sortedBy { it.offset }
+        val plainCodec = detectPlainAudioCodec(sortedChunks[0].file)
+        val cleanGroupTitle = group.title.removeSuffix(" *").trim()
+
+        // 1. Fetch decryption key from API only when cache is encrypted
         onProgress(5f)
-        val keyInfo = fetchKeyAndCodecFromApi(group.trackId, token, group.codec)
-        if (keyInfo == null) {
-            return DecryptResult(false, "Не удалось получить ключ дешифрования для трека ${group.trackId}")
+        val keyHex: String?
+        val apiCodec: String
+        if (plainCodec != null) {
+            keyHex = null
+            apiCodec = plainCodec
+        } else {
+            val keyInfo = fetchKeyAndCodecFromApi(group.trackId, token, group.codec)
+            if (keyInfo == null) {
+                return DecryptResult(false, "Не удалось получить ключ дешифрования для трека ${group.trackId}")
+            }
+            keyHex = keyInfo.first
+            apiCodec = keyInfo.second
         }
-        val (keyHex, apiCodec) = keyInfo
 
         // 2. Fetch track info and album cover (HD 1000x1000)
         onProgress(15f)
@@ -363,36 +398,59 @@ object YaMusicCacheDecryptor {
             android.util.Log.e("YaMusicLsposed", "Cover fetch error: ${e.message}")
         }
 
-        // 3. Decrypt concatenated chunks into temporary file
+        if (coverBytes == null) {
+            try {
+                val meta = AntiCensorCatalog.getMeta()
+                val rawUri = meta.tracks[group.trackId]?.optString("coverUri", "").orEmpty()
+                    .ifEmpty {
+                        val albumId = meta.trackAlbums[group.trackId]
+                        albumId?.let { meta.albums[it]?.optString("coverUri", "") }.orEmpty()
+                    }
+                if (rawUri.isNotEmpty()) {
+                    val full = (if (rawUri.startsWith("http")) rawUri else "https://$rawUri").replace("%%", "1000x1000")
+                    val coverConn = URL(full).openConnection() as HttpURLConnection
+                    coverConn.connectTimeout = 5000
+                    coverConn.readTimeout = 5000
+                    if (coverConn.responseCode in 200..299) {
+                        coverBytes = coverConn.inputStream.readBytes()
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+
+        // 3. Concatenate plain chunks or decrypt AES-128-CTR chunks into temporary file
         val tempDecrypted = File(context.cacheDir, "dec_${System.currentTimeMillis()}_${group.trackId}.tmp")
         try {
-            val keyBytes = hexToBytes(keyHex)
-            val cipher = Cipher.getInstance("AES/CTR/NoPadding")
-            val iv = IvParameterSpec(ByteArray(16))
-            cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), iv)
-
-            val sortedChunks = group.chunks.sortedBy { it.offset }
             val inputStreams = sortedChunks.map { FileInputStream(it.file) }
             val sequenceInputStream = SequenceInputStream(Collections.enumeration(inputStreams))
 
             val totalBytes = group.totalSizeBytes
             var totalRead = 0L
 
-            sequenceInputStream.use { seqIn ->
-                CipherInputStream(seqIn, cipher).use { cipherIn ->
-                    tempDecrypted.outputStream().use { out ->
-                        val buffer = ByteArray(32768)
-                        var bytesRead: Int
-                        var lastReportTime = System.currentTimeMillis()
-                        while (cipherIn.read(buffer).also { bytesRead = it } != -1) {
-                            out.write(buffer, 0, bytesRead)
-                            totalRead += bytesRead
-                            val now = System.currentTimeMillis()
-                            if (totalBytes > 0 && (now - lastReportTime > 200 || totalRead >= totalBytes)) {
-                                lastReportTime = now
-                                val p = 20f + ((totalRead.toFloat() / totalBytes) * 60f)
-                                onProgress(p.coerceAtMost(80f))
-                            }
+            val streamToRead: InputStream = if (keyHex != null) {
+                val keyBytes = hexToBytes(keyHex)
+                val cipher = Cipher.getInstance("AES/CTR/NoPadding")
+                val iv = IvParameterSpec(ByteArray(16))
+                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), iv)
+                CipherInputStream(sequenceInputStream, cipher)
+            } else {
+                sequenceInputStream
+            }
+
+            streamToRead.use { dataIn ->
+                tempDecrypted.outputStream().use { out ->
+                    val buffer = ByteArray(32768)
+                    var bytesRead: Int
+                    var lastReportTime = System.currentTimeMillis()
+                    while (dataIn.read(buffer).also { bytesRead = it } != -1) {
+                        out.write(buffer, 0, bytesRead)
+                        totalRead += bytesRead
+                        val now = System.currentTimeMillis()
+                        if (totalBytes > 0 && (now - lastReportTime > 200 || totalRead >= totalBytes)) {
+                            lastReportTime = now
+                            val p = 20f + ((totalRead.toFloat() / totalBytes) * 60f)
+                            onProgress(p.coerceAtMost(80f))
                         }
                     }
                 }
@@ -400,17 +458,18 @@ object YaMusicCacheDecryptor {
 
             if (!tempDecrypted.exists() || tempDecrypted.length() == 0L) {
                 tempDecrypted.delete()
-                return DecryptResult(false, "Ошибка дешифрования данных AES-128-CTR")
+                return DecryptResult(false, if (keyHex != null) "Ошибка дешифрования данных AES-128-CTR" else "Ошибка чтения данных кэша")
             }
 
             onProgress(85f)
             if (!targetDir.exists()) targetDir.mkdirs()
 
             // 4. Determine format, embed tags and cover art
-            val cleanTitle = sanitizeFileName(group.title).ifEmpty { "Track ${group.trackId}" }
+            val cleanTitle = sanitizeFileName(cleanGroupTitle).ifEmpty { "Track ${group.trackId}" }
             val cleanArtist = sanitizeFileName(group.artist).ifEmpty { "Unknown Artist" }
 
-            val effectiveCodec = if (apiCodec.contains("flac") || group.codec.contains("flac")) "flac"
+            val effectiveCodec = if (plainCodec != null) plainCodec
+                                 else if (apiCodec.contains("flac") || group.codec.contains("flac")) "flac"
                                  else if (apiCodec.contains("mp3") || group.codec.contains("mp3")) "mp3"
                                  else "m4a"
             val extension = when (effectiveCodec) {
@@ -425,9 +484,9 @@ object YaMusicCacheDecryptor {
                 val rawBytes = tempDecrypted.readBytes()
                 val pureFlac = extractFlacFromMp4(rawBytes) ?: rawBytes
                 val taggedFlac = if (pureFlac.size >= 4 && pureFlac[0] == 0x66.toByte() && pureFlac[1] == 0x4C.toByte()) {
-                    tagFlacFile(pureFlac, group.title, group.artist, coverBytes)
+                    tagFlacFile(pureFlac, cleanGroupTitle, group.artist, coverBytes)
                 } else {
-                    tagM4aFile(rawBytes, group.title, group.artist, coverBytes)
+                    tagM4aFile(rawBytes, cleanGroupTitle, group.artist, coverBytes)
                 }
                 outFile.writeBytes(taggedFlac)
             } else if (effectiveCodec == "mp3") {
@@ -435,14 +494,14 @@ object YaMusicCacheDecryptor {
                     val mp3file = Mp3File(tempDecrypted.absolutePath)
                     val id3v2Tag = if (mp3file.hasId3v2Tag()) mp3file.id3v2Tag else com.mpatric.mp3agic.ID3v23Tag()
                     id3v2Tag.artist = group.artist
-                    id3v2Tag.title = group.title
+                    id3v2Tag.title = cleanGroupTitle
                     if (coverBytes != null && coverBytes.isNotEmpty()) {
                         val isPng = coverBytes.size > 8 && coverBytes[0] == 0x89.toByte() && coverBytes[1] == 0x50.toByte()
                         id3v2Tag.setAlbumImage(coverBytes, if (isPng) "image/png" else "image/jpeg")
                     }
                     val id3v1Tag = if (mp3file.hasId3v1Tag()) mp3file.id3v1Tag else com.mpatric.mp3agic.ID3v1Tag()
                     id3v1Tag.artist = group.artist.take(30)
-                    id3v1Tag.title = group.title.take(30)
+                    id3v1Tag.title = cleanGroupTitle.take(30)
                     mp3file.id3v1Tag = id3v1Tag
                     mp3file.id3v2Tag = id3v2Tag
                     val taggedMp3 = File(context.cacheDir, "tagged_${System.currentTimeMillis()}.mp3")
@@ -454,7 +513,7 @@ object YaMusicCacheDecryptor {
                 }
             } else {
                 val rawBytes = tempDecrypted.readBytes()
-                val taggedM4a = tagM4aFile(rawBytes, group.title, group.artist, coverBytes)
+                val taggedM4a = tagM4aFile(rawBytes, cleanGroupTitle, group.artist, coverBytes)
                 outFile.writeBytes(taggedM4a)
             }
 

@@ -67,6 +67,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 import org.json.JSONObject
+import io.github.windyx0.yamusiclsposed.anticensor.AntiCensorCacheCleaner
+import io.github.windyx0.yamusiclsposed.anticensor.AntiCensorCatalog
 
 import java.io.File
 
@@ -238,7 +240,7 @@ fun openUrl(context: Context, url: String) {
 
 
 
-fun fetchLatestRelease(currentVersionCode: Int = 7, currentVersionName: String = "1.4.2", channel: String = "release"): UpdateState {
+fun fetchLatestRelease(currentVersionCode: Int = 8, currentVersionName: String = "2.0", channel: String = "release"): UpdateState {
 
     return try {
 
@@ -482,11 +484,35 @@ val changelogHistory = listOf(
 
     ChangelogItem(
 
+        version = "v2.0",
+
+        date = "Январь 2027",
+
+        isCurrent = true,
+
+        points = listOf(
+
+            "Обход цензуры (F_ckCensor): встроенная подмена цензурированных и удалённых треков, альбомов и исполнителей из базы FkCensorData (S3 + резерв GitHub).",
+
+            "Восстановление каталога и поиска: скрытые треки и альбомы возвращаются в профили артистов, альбомы и результаты поиска, включая удаление плашек блокировки.",
+
+            "Скачивание без цензуры: модуль автоматически загружает оригинальные версии треков из базы F_ckCensor при скачивании по кнопке и в плейлистах.",
+
+            "Локальные лайки и совместимость кэша: сохранение лайков для треков из базы, автоматическая очистка старого цензурированного кэша и поддержка экспорта незашифрованных замен в YaMusicCacheDecryptor.",
+
+            "Новые настройки обхода цензуры: переключатели подмены, звёздочки (*) в названии, скачивания оригиналов, кнопки обновления базы и очистки кэша."
+
+        )
+
+    ),
+
+    ChangelogItem(
+
         version = "v1.4.2",
 
         date = "Ноябрь 2026",
 
-        isCurrent = true,
+        isCurrent = false,
 
         points = listOf(
 
@@ -654,6 +680,18 @@ fun YaMusicSettingsScreen(
 
         var audioFormat by remember { mutableStateOf(config.audioFormat) }
 
+        var antiCensorEnabled by remember { mutableStateOf(config.antiCensorEnabled) }
+
+        var antiCensorMarkTitle by remember { mutableStateOf(config.antiCensorMarkTitle) }
+
+        var antiCensorDownload by remember { mutableStateOf(config.antiCensorDownload) }
+
+        var antiCensorStatus by remember { mutableStateOf(AntiCensorCatalog.status()) }
+
+        var isRefreshingCatalog by remember { mutableStateOf(false) }
+
+        var isCleaningCache by remember { mutableStateOf(false) }
+
 
 
         var isFolderPickerOpen by remember { mutableStateOf(false) }
@@ -676,7 +714,7 @@ fun YaMusicSettingsScreen(
 
                 withContext(Dispatchers.IO) {
 
-                    updateState = fetchLatestRelease(7, "1.4.2", updateChannel)
+                    updateState = fetchLatestRelease(8, "2.0", updateChannel)
 
                 }
 
@@ -766,7 +804,13 @@ fun YaMusicSettingsScreen(
 
                             updateChannel = updateChannel,
 
-                            audioFormat = audioFormat
+                            audioFormat = audioFormat,
+
+                            antiCensorEnabled = antiCensorEnabled,
+
+                            antiCensorMarkTitle = antiCensorMarkTitle,
+
+                            antiCensorDownload = antiCensorDownload
 
                         )
 
@@ -860,7 +904,7 @@ fun YaMusicSettingsScreen(
 
                                     Text(
 
-                                        text = "v1.4.2",
+                                        text = "v2.0",
 
                                         style = MaterialTheme.typography.labelMedium,
 
@@ -1664,6 +1708,440 @@ fun YaMusicSettingsScreen(
 
 
 
+                            // Section: Anti-Censor (F_ckCensor)
+
+                            item {
+
+                                Md3SectionCard(title = "Обход цензуры (F_ckCensor)") {
+
+                                    val statusText = when {
+
+                                        isRefreshingCatalog || (antiCensorStatus.isLoading && antiCensorStatus.trackCount == 0) ->
+
+                                            "Загрузка базы замен..."
+
+                                        antiCensorStatus.trackCount > 0 ->
+
+                                            "База активна: ${antiCensorStatus.trackCount} треков • ${antiCensorStatus.albumCount} альбомов"
+
+                                        !antiCensorStatus.lastError.isNullOrEmpty() ->
+
+                                            "Ошибка: ${antiCensorStatus.lastError}"
+
+                                        else ->
+
+                                            "База замен еще не загружена"
+
+                                    }
+
+                                    Surface(
+
+                                        shape = RoundedCornerShape(10.dp),
+
+                                        color = when {
+
+                                            antiCensorStatus.trackCount > 0 -> MaterialTheme.colorScheme.tertiaryContainer
+
+                                            !antiCensorStatus.lastError.isNullOrEmpty() -> MaterialTheme.colorScheme.errorContainer
+
+                                            else -> MaterialTheme.colorScheme.surfaceContainerHighest
+
+                                        },
+
+                                        modifier = Modifier.fillMaxWidth()
+
+                                    ) {
+
+                                        Text(
+
+                                            text = statusText,
+
+                                            style = MaterialTheme.typography.bodySmall,
+
+                                            fontWeight = FontWeight.Medium,
+
+                                            color = when {
+
+                                                antiCensorStatus.trackCount > 0 -> MaterialTheme.colorScheme.onTertiaryContainer
+
+                                                !antiCensorStatus.lastError.isNullOrEmpty() -> MaterialTheme.colorScheme.onErrorContainer
+
+                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+
+                                            },
+
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+
+                                        )
+
+                                    }
+
+                                    Spacer(modifier = Modifier.height(10.dp))
+
+                                    Surface(
+
+                                        modifier = Modifier
+
+                                            .fillMaxWidth()
+
+                                            .clip(RoundedCornerShape(14.dp))
+
+                                            .clickable { antiCensorEnabled = !antiCensorEnabled },
+
+                                        color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.5f),
+
+                                        shape = RoundedCornerShape(14.dp)
+
+                                    ) {
+
+                                        Row(
+
+                                            modifier = Modifier
+
+                                                .fillMaxWidth()
+
+                                                .padding(horizontal = 14.dp, vertical = 12.dp),
+
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+
+                                            verticalAlignment = Alignment.CenterVertically
+
+                                        ) {
+
+                                            Column(modifier = Modifier.weight(1f)) {
+
+                                                Text(
+
+                                                    text = "Включить обход цензуры",
+
+                                                    style = MaterialTheme.typography.bodyLarge,
+
+                                                    fontWeight = FontWeight.Medium,
+
+                                                    color = MaterialTheme.colorScheme.onSurface
+
+                                                )
+
+                                                Text(
+
+                                                    text = "Подмена цензурированных и удалённых треков, альбомов и поиска из базы F_ckCensor",
+
+                                                    style = MaterialTheme.typography.bodySmall,
+
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+
+                                                )
+
+                                            }
+
+                                            Spacer(modifier = Modifier.width(8.dp))
+
+                                            Switch(
+
+                                                checked = antiCensorEnabled,
+
+                                                onCheckedChange = { antiCensorEnabled = it }
+
+                                            )
+
+                                        }
+
+                                    }
+
+                                    if (antiCensorEnabled) {
+
+                                        Spacer(modifier = Modifier.height(8.dp))
+
+                                        Surface(
+
+                                            modifier = Modifier
+
+                                                .fillMaxWidth()
+
+                                                .clip(RoundedCornerShape(14.dp))
+
+                                                .clickable { antiCensorMarkTitle = !antiCensorMarkTitle },
+
+                                            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.5f),
+
+                                            shape = RoundedCornerShape(14.dp)
+
+                                        ) {
+
+                                            Row(
+
+                                                modifier = Modifier
+
+                                                    .fillMaxWidth()
+
+                                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+
+                                                verticalAlignment = Alignment.CenterVertically
+
+                                            ) {
+
+                                                Column(modifier = Modifier.weight(1f)) {
+
+                                                    Text(
+
+                                                        text = "Помечать треки звёздочкой (*)",
+
+                                                        style = MaterialTheme.typography.bodyMedium,
+
+                                                        fontWeight = FontWeight.Medium,
+
+                                                        color = MaterialTheme.colorScheme.onSurface
+
+                                                    )
+
+                                                    Text(
+
+                                                        text = "Добавляет * в конец названия подменённого трека",
+
+                                                        style = MaterialTheme.typography.bodySmall,
+
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+
+                                                    )
+
+                                                }
+
+                                                Spacer(modifier = Modifier.width(8.dp))
+
+                                                Switch(
+
+                                                    checked = antiCensorMarkTitle,
+
+                                                    onCheckedChange = { antiCensorMarkTitle = it }
+
+                                                )
+
+                                            }
+
+                                        }
+
+                                        Spacer(modifier = Modifier.height(8.dp))
+
+                                        Surface(
+
+                                            modifier = Modifier
+
+                                                .fillMaxWidth()
+
+                                                .clip(RoundedCornerShape(14.dp))
+
+                                                .clickable { antiCensorDownload = !antiCensorDownload },
+
+                                            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.5f),
+
+                                            shape = RoundedCornerShape(14.dp)
+
+                                        ) {
+
+                                            Row(
+
+                                                modifier = Modifier
+
+                                                    .fillMaxWidth()
+
+                                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+
+                                                verticalAlignment = Alignment.CenterVertically
+
+                                            ) {
+
+                                                Column(modifier = Modifier.weight(1f)) {
+
+                                                    Text(
+
+                                                        text = "Скачивать версии без цензуры",
+
+                                                        style = MaterialTheme.typography.bodyMedium,
+
+                                                        fontWeight = FontWeight.Medium,
+
+                                                        color = MaterialTheme.colorScheme.onSurface
+
+                                                    )
+
+                                                    Text(
+
+                                                        text = "Скачивает оригиналы из базы F_ckCensor вместо цензурированных версий",
+
+                                                        style = MaterialTheme.typography.bodySmall,
+
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+
+                                                    )
+
+                                                }
+
+                                                Spacer(modifier = Modifier.width(8.dp))
+
+                                                Switch(
+
+                                                    checked = antiCensorDownload,
+
+                                                    onCheckedChange = { antiCensorDownload = it }
+
+                                                )
+
+                                            }
+
+                                        }
+
+                                    }
+
+                                    Spacer(modifier = Modifier.height(10.dp))
+
+                                    Row(
+
+                                        modifier = Modifier.fillMaxWidth(),
+
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+
+                                        verticalAlignment = Alignment.CenterVertically
+
+                                    ) {
+
+                                        FilledTonalButton(
+
+                                            modifier = Modifier.weight(1f),
+
+                                            enabled = !isRefreshingCatalog,
+
+                                            onClick = {
+
+                                                coroutineScope.launch {
+
+                                                    isRefreshingCatalog = true
+
+                                                    val ok = withContext(Dispatchers.IO) {
+
+                                                        AntiCensorCatalog.refreshNow(activity)
+
+                                                    }
+
+                                                    antiCensorStatus = AntiCensorCatalog.status()
+
+                                                    isRefreshingCatalog = false
+
+                                                    val msg = if (ok) {
+
+                                                        "База обновлена: ${antiCensorStatus.trackCount} треков"
+
+                                                    } else {
+
+                                                        "Не удалось обновить базу"
+
+                                                    }
+
+                                                    Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+
+                                                }
+
+                                            },
+
+                                            shape = RoundedCornerShape(10.dp),
+
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+
+                                        ) {
+
+                                            Text(
+
+                                                text = if (isRefreshingCatalog) "Загрузка..." else "Обновить базу",
+
+                                                maxLines = 1,
+
+                                                softWrap = false,
+
+                                                style = MaterialTheme.typography.labelMedium
+
+                                            )
+
+                                        }
+
+                                        OutlinedButton(
+
+                                            modifier = Modifier.weight(1f),
+
+                                            enabled = !isCleaningCache,
+
+                                            onClick = {
+
+                                                coroutineScope.launch {
+
+                                                    isCleaningCache = true
+
+                                                    val removed = withContext(Dispatchers.IO) {
+
+                                                        AntiCensorCacheCleaner.clean(activity)
+
+                                                    }
+
+                                                    isCleaningCache = false
+
+                                                    val msg = if (removed > 0) {
+
+                                                        "Очищено записей кэша: $removed"
+
+                                                    } else {
+
+                                                        "Кэш уже актуален"
+
+                                                    }
+
+                                                    Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+
+                                                }
+
+                                            },
+
+                                            shape = RoundedCornerShape(10.dp),
+
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+
+                                        ) {
+
+                                            Text(
+
+                                                text = if (isCleaningCache) "Очистка..." else "Очистить кэш",
+
+                                                maxLines = 1,
+
+                                                softWrap = false,
+
+                                                style = MaterialTheme.typography.labelMedium
+
+                                            )
+
+                                        }
+
+                                    }
+
+                                    Spacer(modifier = Modifier.height(6.dp))
+
+                                    Text(
+
+                                        text = "База замен: F_ckCensor / FckCensorData",
+
+                                        style = MaterialTheme.typography.labelSmall,
+
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+
+                                    )
+
+                                }
+
+                            }
+
+
+
                             // Section 4: Updates & Changelog
 
                             item {
@@ -1684,7 +2162,7 @@ fun YaMusicSettingsScreen(
 
                                             Text(
 
-                                                text = "Текущая версия: v1.4.2 (код 7)",
+                                                text = "Текущая версия: v2.0 (код 8)",
 
                                                 style = MaterialTheme.typography.bodyMedium,
 
@@ -1904,7 +2382,7 @@ fun YaMusicSettingsScreen(
 
                                                         withContext(Dispatchers.IO) {
 
-                                                            updateState = fetchLatestRelease(7, "1.4.2", ch)
+                                                            updateState = fetchLatestRelease(8, "2.0", ch)
 
                                                         }
 
@@ -1946,7 +2424,7 @@ fun YaMusicSettingsScreen(
 
                                                     withContext(Dispatchers.IO) {
 
-                                                        updateState = fetchLatestRelease(7, "1.4.2", updateChannel)
+                                                        updateState = fetchLatestRelease(8, "2.0", updateChannel)
 
                                                     }
 
@@ -1994,7 +2472,7 @@ fun YaMusicSettingsScreen(
 
                                     Text(
 
-                                        text = "Версия 1.4.2 (код 7) • Разработчик: Windyx0",
+                                        text = "Версия 2.0 (код 8) • Разработчик: Windyx0",
 
                                         style = MaterialTheme.typography.bodyMedium,
 
@@ -2232,7 +2710,13 @@ fun YaMusicSettingsScreen(
 
                                             updateChannel = updateChannel,
 
-                                            audioFormat = audioFormat
+                                            audioFormat = audioFormat,
+
+                                            antiCensorEnabled = antiCensorEnabled,
+
+                                            antiCensorMarkTitle = antiCensorMarkTitle,
+
+                                            antiCensorDownload = antiCensorDownload
 
                                         )
 

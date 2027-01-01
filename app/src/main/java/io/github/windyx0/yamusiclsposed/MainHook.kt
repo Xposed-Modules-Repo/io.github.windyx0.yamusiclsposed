@@ -32,6 +32,9 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import io.github.windyx0.yamusiclsposed.anticensor.AntiCensorCatalog
+import io.github.windyx0.yamusiclsposed.anticensor.AntiCensorConfig
+import io.github.windyx0.yamusiclsposed.anticensor.AntiCensorHooks
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
@@ -49,7 +52,10 @@ data class Config(
     val customFolder: String,
     val manualToken: String,
     val updateChannel: String = "release",
-    val audioFormat: String = "MP3" // "MP3", "FLAC", "M4A"
+    val audioFormat: String = "MP3", // "MP3", "FLAC", "M4A"
+    val antiCensorEnabled: Boolean = true,
+    val antiCensorMarkTitle: Boolean = true,
+    val antiCensorDownload: Boolean = true
 )
 
 fun saveConfig(activity: Activity, config: Config) {
@@ -63,7 +69,16 @@ fun saveConfig(activity: Activity, config: Config) {
         .putString("token", config.manualToken)
         .putString("update_channel", config.updateChannel)
         .putString("audio_format", config.audioFormat)
+        .putBoolean("anti_censor_enabled", config.antiCensorEnabled)
+        .putBoolean("anti_censor_mark_title", config.antiCensorMarkTitle)
+        .putBoolean("anti_censor_download", config.antiCensorDownload)
         .commit()
+
+    AntiCensorConfig.update(
+        enabled = config.antiCensorEnabled,
+        markTitle = config.antiCensorMarkTitle,
+        download = config.antiCensorDownload
+    )
 
     if (config.manualToken.isNotBlank()) {
         MainHook.onTokenFound(config.manualToken, "Manual Config", activity)
@@ -89,7 +104,10 @@ fun loadConfig(activity: Activity): Config {
         customFolder = prefs.getString("custom_folder", "") ?: "",
         manualToken = prefs.getString("token", "") ?: "",
         updateChannel = prefs.getString("update_channel", "release") ?: "release",
-        audioFormat = prefs.getString("audio_format", "MP3") ?: "MP3"
+        audioFormat = prefs.getString("audio_format", "MP3") ?: "MP3",
+        antiCensorEnabled = prefs.getBoolean("anti_censor_enabled", true),
+        antiCensorMarkTitle = prefs.getBoolean("anti_censor_mark_title", true),
+        antiCensorDownload = prefs.getBoolean("anti_censor_download", true)
     )
 }
 
@@ -639,6 +657,7 @@ class MainHook : IXposedHookLoadPackage, IXposedHookZygoteInit {
 
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
         if (lpparam.packageName != "ru.yandex.music") return
+        cleanupPublicMetaLog()
 
         android.util.Log.e("YaMusicLsposed", "Successfully hooked into Yandex Music! Process: ${lpparam.processName}")
         hookResourcesForMissingComposeStrings(lpparam)
@@ -646,6 +665,9 @@ class MainHook : IXposedHookLoadPackage, IXposedHookZygoteInit {
         hookMediaSession(lpparam)
         hookNetworkForToken(lpparam)
         hookUI(lpparam)
+        if (lpparam.processName == "ru.yandex.music") {
+            AntiCensorHooks.install(lpparam.classLoader)
+        }
     }
 
     private fun hookResourcesForMissingComposeStrings(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -721,6 +743,9 @@ class MainHook : IXposedHookLoadPackage, IXposedHookZygoteInit {
                         val app = param.thisObject as? Application ?: return
                         appContext = app
                         injectModuleAssets(app)
+                        if (app.packageName == "ru.yandex.music") {
+                            AntiCensorHooks.onApplicationCreate(app)
+                        }
                         thread {
                             try {
                                 findToken(app)
@@ -1540,7 +1565,7 @@ class MainHook : IXposedHookLoadPackage, IXposedHookZygoteInit {
             } catch (e: Throwable) {}
         }
 
-        val title = currentTitle ?: "Unknown Title"
+        val title = (currentTitle ?: "Unknown Title").removeSuffix(" *").trim()
         val artist = currentArtist ?: "Unknown Artist"
         val rawMediaId = currentMediaId
 
@@ -1707,6 +1732,112 @@ class MainHook : IXposedHookLoadPackage, IXposedHookZygoteInit {
                     notifyTrackProgress(0, 0f, "")
                     return@thread
                 }
+
+                val uncensoredUrl = if (config.antiCensorEnabled && config.antiCensorDownload) {
+                    AntiCensorCatalog.urlFor(resolvedMediaId)
+                } else null
+
+                if (uncensoredUrl != null) {
+                    var finalTitle = title.removeSuffix(" *").trim()
+                    var finalArtist = artist
+                    var finalCoverUrl = coverUrl
+                    try {
+                        val trackUrl = URL("https://api.music.yandex.net/tracks/$resolvedMediaId")
+                        val trackConn = trackUrl.openConnection() as HttpURLConnection
+                        trackConn.connectTimeout = 5000
+                        trackConn.readTimeout = 5000
+                        if (token.isNotEmpty()) {
+                            trackConn.setRequestProperty("Authorization", "OAuth $token")
+                        }
+                        if (trackConn.responseCode in 200..299) {
+                            val trackResponse = trackConn.inputStream.bufferedReader().use(BufferedReader::readText)
+                            val trackJson = org.json.JSONObject(trackResponse)
+                            val trackArray = trackJson.optJSONArray("result")
+                            if (trackArray != null && trackArray.length() > 0) {
+                                val track = trackArray.getJSONObject(0)
+                                val tTitle = track.optString("title", finalTitle).removeSuffix(" *").trim()
+                                val tVersion = track.optString("version", "")
+                                if (tTitle.isNotEmpty()) {
+                                    finalTitle = if (tVersion.isNotEmpty()) "$tTitle ($tVersion)" else tTitle
+                                }
+                                val arr = track.optJSONArray("artists")
+                                if (arr != null && arr.length() > 0) {
+                                    val list = mutableListOf<String>()
+                                    for (j in 0 until arr.length()) {
+                                        val n = arr.optJSONObject(j)?.optString("name", "") ?: ""
+                                        if (n.isNotEmpty()) list.add(n)
+                                    }
+                                    if (list.isNotEmpty()) finalArtist = list.joinToString(", ")
+                                }
+                                val albums = track.optJSONArray("albums")
+                                if (albums != null && albums.length() > 0 && shouldDownloadCover) {
+                                    val coverUri = albums.getJSONObject(0).optString("coverUri", "")
+                                    if (coverUri.isNotEmpty()) {
+                                        finalCoverUrl = "https://" + coverUri.replace("%%", coverSize)
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e: Throwable) {
+                        android.util.Log.e("YaMusicLsposed", "Failed to fetch track info for uncensored: ${e.message}")
+                    }
+                    try {
+                        val meta = AntiCensorCatalog.getMeta()
+                        val metaObj = meta.tracks[resolvedMediaId]
+                        if (metaObj != null) {
+                            val mt = metaObj.optString("title", "").removeSuffix(" *").trim()
+                            if (mt.isNotEmpty()) finalTitle = mt
+                            val mArtists = metaObj.optJSONArray("artists")
+                            if (mArtists != null && mArtists.length() > 0) {
+                                val list = mutableListOf<String>()
+                                for (j in 0 until mArtists.length()) {
+                                    val n = mArtists.optJSONObject(j)?.optString("name", "") ?: ""
+                                    if (n.isNotEmpty()) list.add(n)
+                                }
+                                if (list.isNotEmpty()) finalArtist = list.joinToString(", ")
+                            }
+                            if (shouldDownloadCover && finalCoverUrl.isNullOrEmpty()) {
+                                val mCover = metaObj.optString("coverUri", "")
+                                if (mCover.isNotEmpty()) {
+                                    finalCoverUrl = (if (mCover.startsWith("http")) mCover else "https://$mCover").replace("%%", coverSize)
+                                }
+                            }
+                        }
+                        if (shouldDownloadCover && finalCoverUrl.isNullOrEmpty()) {
+                            val albumId = meta.trackAlbums[resolvedMediaId]
+                            val aCover = albumId?.let { meta.albums[it]?.optString("coverUri", "") } ?: ""
+                            if (aCover.isNotEmpty()) {
+                                finalCoverUrl = (if (aCover.startsWith("http")) aCover else "https://$aCover").replace("%%", coverSize)
+                            }
+                        }
+                    } catch (_: Throwable) {}
+
+                    initNotification(activity)
+                    val savedSuccess = downloadAndTagFile(
+                        activity = activity,
+                        audioUrl = uncensoredUrl,
+                        coverUrl = finalCoverUrl,
+                        artist = finalArtist,
+                        title = finalTitle,
+                        downloadFolder = downloadFolder,
+                        targetExtension = "mp3"
+                    ) { progress ->
+                        notifyTrackProgress(1, progress, "Загрузка ${progress.toInt()}%")
+                        updateNotification("Скачивание трека", "$finalArtist - $finalTitle", 100, progress.toInt(), false)
+                    }
+                    cancelNotification()
+                    if (savedSuccess) {
+                        notifyTrackProgress(2, 100f, "Готово!")
+                        Thread.sleep(1000)
+                        notifyTrackProgress(0, 0f, "")
+                    } else {
+                        notifyTrackProgress(0, 0f, "Ошибка сохранения!")
+                        activity.runOnUiThread {
+                            Toast.makeText(activity, "Не удалось сохранить файл! Проверьте папку.", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    return@thread
+                }
                 
                 if (downloadInfoUrlStr == null) {
                     val infoUrl = URL("https://api.music.yandex.net/tracks/$resolvedMediaId/download-info")
@@ -1786,9 +1917,9 @@ class MainHook : IXposedHookLoadPackage, IXposedHookZygoteInit {
                             val trackArray = trackJson.getJSONArray("result")
                             if (trackArray.length() > 0) {
                                 val track = trackArray.getJSONObject(0)
-                                val tTitle = track.optString("title", title)
+                                val tTitle = track.optString("title", title).removeSuffix(" *").trim()
                                 val tVersion = track.optString("version", "")
-                                finalTitle = if (tVersion.isNotEmpty()) "$tTitle ($tVersion)" else tTitle
+                                finalTitle = (if (tVersion.isNotEmpty()) "$tTitle ($tVersion)" else tTitle).removeSuffix(" *").trim()
                                 
                                 if (track.has("artists")) {
                                     val arr = track.getJSONArray("artists")
@@ -2027,6 +2158,38 @@ class MainHook : IXposedHookLoadPackage, IXposedHookZygoteInit {
                 attempts++
                 try {
                     if (cancelCheck?.invoke() == true) { onError?.invoke(); return@thread }
+
+                    val cleanTitle = title.removeSuffix(" *").trim()
+                    val uncensoredUrl = if (AntiCensorConfig.enabled && AntiCensorConfig.useUncensoredForDownload) {
+                        AntiCensorCatalog.urlFor(trackId)
+                    } else null
+                    if (uncensoredUrl != null) {
+                        val ok = downloadAndTagFile(
+                            activity = activity,
+                            audioUrl = uncensoredUrl,
+                            coverUrl = coverUrl,
+                            artist = artist,
+                            title = cleanTitle,
+                            downloadFolder = downloadFolder,
+                            trackIndex = trackIndex,
+                            totalTracks = totalTracks,
+                            cancelCheck = cancelCheck,
+                            targetExtension = "mp3"
+                        ) { progress ->
+                            onStateChange(1, progress)
+                        }
+                        if (ok) {
+                            onStateChange(2, 100f)
+                            onSuccess()
+                            return@thread
+                        } else if (attempts >= maxAttempts) {
+                            onError?.invoke()
+                            return@thread
+                        } else {
+                            try { Thread.sleep(400) } catch (_: Throwable) {}
+                            continue
+                        }
+                    }
 
                     var directDownloadUrl: String? = null
                     var targetExt = "mp3"
@@ -2276,7 +2439,8 @@ class MainHook : IXposedHookLoadPackage, IXposedHookZygoteInit {
                     val isAvailable = track.optBoolean("available", true)
                     val hasError = track.has("error") && track.optString("error").isNotEmpty()
                     val tId = track.optString("id", "")
-                    if (isAvailable && !hasError && tId.isNotEmpty() && track.has("title") && seenIds.add(tId)) {
+                    val hasAntiCensor = config.antiCensorEnabled && config.antiCensorDownload && AntiCensorCatalog.urlFor(tId) != null
+                    if (((isAvailable && !hasError) || hasAntiCensor) && tId.isNotEmpty() && track.has("title") && seenIds.add(tId)) {
                         tracksToDownload.add(track)
                     }
                 }
@@ -2321,7 +2485,7 @@ class MainHook : IXposedHookLoadPackage, IXposedHookZygoteInit {
                             
                             val track = tracksToDownload[currentIndex]
                             val tId = track.optString("id", "")
-                            var tTitle = track.optString("title", "Unknown")
+                            var tTitle = track.optString("title", "Unknown").removeSuffix(" *").trim()
                             val tVersion = track.optString("version", "")
                             if (tVersion.isNotEmpty()) {
                                 tTitle = "$tTitle ($tVersion)"
