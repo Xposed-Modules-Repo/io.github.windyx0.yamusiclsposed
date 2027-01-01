@@ -36,7 +36,7 @@ object AntiCensorJsonPatcher {
         if (path != null && value is JSONObject) {
             val lm = TRACK_LYRICS_PATTERN.matcher(path)
             if (lm.matches()) {
-                val trackId = lm.group(1)
+                val trackId = lm.group(1) ?: return null
                 val lyr = AntiCensorCatalog.lyricsOf(trackId)
                 if (lyr != null) {
                     value.remove("error")
@@ -270,6 +270,32 @@ object AntiCensorJsonPatcher {
             }
         }
 
+        val artists = track.optJSONArray("artists")
+        if (artists != null) {
+            for (i in 0 until artists.length()) {
+                val a = artists.optJSONObject(i) ?: continue
+                if (applyArtist(a, meta)) changed = true
+            }
+        }
+
+        val trackTitleForMeta = track.optString("title", "")
+        if (id.isNotEmpty() && trackTitleForMeta.isNotEmpty()) {
+            val artistNames = ArrayList<String>()
+            val aForMeta = track.optJSONArray("artists")
+            if (aForMeta != null) {
+                for (i in 0 until aForMeta.length()) {
+                    val name = aForMeta.optJSONObject(i)?.optString("name", "")?.trim().orEmpty()
+                    if (name.isNotEmpty()) artistNames.add(name)
+                }
+            }
+            AntiCensorLyricsFallback.rememberTrack(
+                id,
+                trackTitleForMeta,
+                artistNames,
+                track.optLong("durationMs", 0L)
+            )
+        }
+
         val lyr = AntiCensorCatalog.lyricsOf(id)
         if (lyr != null) {
             track.put("lyricsAvailable", true)
@@ -280,13 +306,20 @@ object AntiCensorJsonPatcher {
                     .put("hasAvailableSyncLyrics", lyr.isSync)
             )
             changed = true
-        }
-
-        val artists = track.optJSONArray("artists")
-        if (artists != null) {
-            for (i in 0 until artists.length()) {
-                val a = artists.optJSONObject(i) ?: continue
-                if (applyArtist(a, meta)) changed = true
+        } else {
+            val info = track.optJSONObject("lyricsInfo")
+            val hasAnyLyrics = track.optBoolean("lyricsAvailable", false) ||
+                info?.optBoolean("hasAvailableTextLyrics", false) == true ||
+                info?.optBoolean("hasAvailableSyncLyrics", false) == true
+            if (!hasAnyLyrics) {
+                track.put("lyricsAvailable", true)
+                track.put(
+                    "lyricsInfo",
+                    JSONObject()
+                        .put("hasAvailableTextLyrics", true)
+                        .put("hasAvailableSyncLyrics", true)
+                )
+                changed = true
             }
         }
 

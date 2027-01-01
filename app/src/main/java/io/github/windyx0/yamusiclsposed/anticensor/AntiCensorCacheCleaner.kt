@@ -157,13 +157,17 @@ object AntiCensorCacheCleaner {
             try {
                 while (cursor.moveToNext()) {
                     val origId = cursor.getString(0) ?: continue
-                    val lyr = AntiCensorCatalog.lyricsOf(origId) ?: continue
                     val lyrAvail = cursor.getInt(1)
                     val txtAvail = cursor.getInt(2)
                     val syncAvail = cursor.getInt(3)
-                    val syncVal = if (lyr.isSync) 1 else 0
-                    if (lyrAvail == 0 || txtAvail == 0 || syncAvail != syncVal) {
-                        toUpdate.add(origId to syncVal)
+                    val lyr = AntiCensorCatalog.lyricsOf(origId)
+                    if (lyr != null) {
+                        val syncVal = if (lyr.isSync) 1 else 0
+                        if (lyrAvail == 0 || txtAvail == 0 || syncAvail != syncVal) {
+                            toUpdate.add(origId to syncVal)
+                        }
+                    } else if (lyrAvail == 0 && txtAvail == 0 && syncAvail == 0) {
+                        toUpdate.add(origId to 1)
                     }
                 }
             } finally {

@@ -261,6 +261,7 @@ object AntiCensorCatalog {
 
     fun clearRuntimeCaches() {
         noTwinCache.clear()
+        AntiCensorLyricsFallback.clearCache()
     }
 
     fun start(context: Context) {

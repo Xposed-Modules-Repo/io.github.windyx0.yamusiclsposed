@@ -62,6 +62,11 @@ object AntiCensorHooks {
         } catch (t: Throwable) {
             Log.e(TAG, "AntiCensor: hookS3AuthStrip failed: ${t.message}")
         }
+        try {
+            hookCleartextLoopback(classLoader)
+        } catch (t: Throwable) {
+            Log.e(TAG, "AntiCensor: hookCleartextLoopback failed: ${t.message}")
+        }
     }
 
     fun onApplicationCreate(app: Application) {
@@ -70,6 +75,7 @@ object AntiCensorHooks {
             started = true
         }
         AntiCensorConfig.init(app)
+        AntiCensorLyricsFallback.init(app)
         AntiCensorLikes.start(app)
         AntiCensorCatalog.start(app)
         if (AntiCensorConfig.enabled) {
@@ -150,7 +156,9 @@ object AntiCensorHooks {
                     if (!AntiCensorConfig.enabled) return
 
                     if (urlStr != null && urlStr.contains("/lyrics/") &&
-                        (urlStr.contains("s3.spb.sprinthost.ru") || urlStr.contains("raw.githubusercontent.com"))
+                        (urlStr.contains("s3.spb.sprinthost.ru") ||
+                            urlStr.contains("raw.githubusercontent.com") ||
+                            urlStr.contains("127.0.0.1"))
                     ) {
                         Log.i(TAG, "AntiCensor: external lyrics HTTP $code -> $urlStr")
                     }
@@ -398,7 +406,8 @@ object AntiCensorHooks {
                     }
                     if (urlStr == null) return
                     if (!urlStr.contains("s3.spb.sprinthost.ru") &&
-                        !urlStr.contains("raw.githubusercontent.com")
+                        !urlStr.contains("raw.githubusercontent.com") &&
+                        !urlStr.contains("127.0.0.1")
                     ) {
                         return
                     }
@@ -451,6 +460,33 @@ object AntiCensorHooks {
         Log.i(TAG, "AntiCensor: hookS3AuthStrip installed ($hooked)")
     }
 
+    private fun hookCleartextLoopback(classLoader: ClassLoader) {
+        val hook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                if (param.args.size == 1) {
+                    val host = param.args[0] as? String
+                    if (host == "127.0.0.1" || host == "localhost") {
+                        param.result = true
+                    }
+                }
+            }
+        }
+        var hooked = 0
+        val targets = listOfNotNull(
+            XposedHelpers.findClassIfExists("android.security.NetworkSecurityPolicy", null),
+            XposedHelpers.findClassIfExists("android.security.net.config.ConfigNetworkSecurityPolicy", null),
+            XposedHelpers.findClassIfExists("android.security.net.config.ConfigNetworkSecurityPolicy", classLoader)
+        ).distinct()
+        for (cls in targets) {
+            try {
+                val results = XposedBridge.hookAllMethods(cls, "isCleartextTrafficPermitted", hook)
+                hooked += results.size
+            } catch (_: Throwable) {
+            }
+        }
+        Log.i(TAG, "AntiCensor: hookCleartextLoopback installed ($hooked)")
+    }
+
     internal fun syntheticLyricId(trackId: String): Int {
         val parsed = trackId.toLongOrNull() ?: return 1
         val mod = (parsed % 1_000_000_000L).toInt()
@@ -493,18 +529,39 @@ object AntiCensorHooks {
         if (path != null) {
             val lm = LYRICS_PATH_PATTERN.matcher(path)
             if (lm.matches()) {
-                val trackId = lm.group(1)
+                val trackId = lm.group(1) ?: return null
                 val lyr = AntiCensorCatalog.lyricsOf(trackId)
                 if (lyr != null) {
                     Log.i(TAG, "AntiCensor: rescuing lyrics for track $trackId after HTTP $code -> ${lyr.url}")
-                    return buildSyntheticLyrics(trackId, lyr.url)
+                    return buildSyntheticLyrics(trackId, lyr.url, "F_ckCensor")
+                }
+                val format = queryParam(cleaned, "format") ?: "LRC"
+                val durationMs = queryParam(cleaned, "durationMs")?.toLongOrNull() ?: 0L
+                val fb = AntiCensorLyricsFallback.resolve(trackId, format, durationMs)
+                if (fb != null) {
+                    Log.i(TAG, "AntiCensor: rescuing lyrics for track $trackId via ${fb.source} -> ${fb.downloadUrl}")
+                    return buildSyntheticLyrics(trackId, fb.downloadUrl, fb.source)
                 }
             }
         }
         return emptyFor(rawWithUrl)
     }
 
-    private fun buildSyntheticLyrics(trackId: String, downloadUrl: String): String {
+    private fun queryParam(url: String, key: String): String? {
+        val qIdx = url.indexOf('?')
+        if (qIdx < 0 || qIdx + 1 >= url.length) return null
+        val query = url.substring(qIdx + 1).substringBefore('#')
+        for (pair in query.split('&')) {
+            val eqIdx = pair.indexOf('=')
+            val k = if (eqIdx >= 0) pair.substring(0, eqIdx) else pair
+            if (k == key) {
+                return if (eqIdx >= 0) pair.substring(eqIdx + 1) else ""
+            }
+        }
+        return null
+    }
+
+    private fun buildSyntheticLyrics(trackId: String, downloadUrl: String, sourceName: String = "F_ckCensor"): String {
         val payload = JSONObject()
             .put("downloadUrl", downloadUrl)
             .put("lyricId", syntheticLyricId(trackId))
@@ -514,8 +571,8 @@ object AntiCensorHooks {
                 "major",
                 JSONObject()
                     .put("id", 560)
-                    .put("name", "F_ckCensor")
-                    .put("prettyName", "F_ckCensor")
+                    .put("name", sourceName)
+                    .put("prettyName", sourceName)
             )
         return JSONObject()
             .put(
