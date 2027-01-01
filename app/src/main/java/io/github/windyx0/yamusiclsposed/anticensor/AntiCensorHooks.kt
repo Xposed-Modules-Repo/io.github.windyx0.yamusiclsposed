@@ -57,6 +57,11 @@ object AntiCensorHooks {
         } catch (t: Throwable) {
             Log.e(TAG, "AntiCensor: hookCipherPassthrough failed: ${t.message}")
         }
+        try {
+            hookS3AuthStrip(classLoader)
+        } catch (t: Throwable) {
+            Log.e(TAG, "AntiCensor: hookS3AuthStrip failed: ${t.message}")
+        }
     }
 
     fun onApplicationCreate(app: Application) {
@@ -143,6 +148,12 @@ object AntiCensorHooks {
                     }
 
                     if (!AntiCensorConfig.enabled) return
+
+                    if (urlStr != null && urlStr.contains("/lyrics/") &&
+                        (urlStr.contains("s3.spb.sprinthost.ru") || urlStr.contains("raw.githubusercontent.com"))
+                    ) {
+                        Log.i(TAG, "AntiCensor: external lyrics HTTP $code -> $urlStr")
+                    }
 
                     if (urlStr != null && urlStr.contains("/likes/tracks/")) {
                         try {
@@ -325,6 +336,127 @@ object AntiCensorHooks {
         Log.i(TAG, "AntiCensor: hookCipherPassthrough installed")
     }
 
+    private fun hookS3AuthStrip(classLoader: ClassLoader) {
+        val retrofitResponse = XposedHelpers.findClass("retrofit2.Response", classLoader)
+        val okHttpResponseClass = retrofitResponse.declaredConstructors
+            .firstOrNull { it.parameterTypes.size == 3 }
+            ?.parameterTypes
+            ?.getOrNull(0)
+            ?: throw IllegalStateException("OkHttp Response class not found")
+
+        val responseCtor = okHttpResponseClass.declaredConstructors
+            .filter { it.parameterTypes.size >= 5 }
+            .maxByOrNull { it.parameterTypes.size }
+            ?: okHttpResponseClass.declaredConstructors.maxByOrNull { it.parameterTypes.size }
+            ?: throw IllegalStateException("OkHttp Response constructor not found")
+
+        val okHttpRequestClass = responseCtor.parameterTypes.getOrNull(0)
+            ?: throw IllegalStateException("OkHttp Request class not found")
+
+        var hooked = 0
+        for (ctor in okHttpRequestClass.declaredConstructors) {
+            val params = ctor.parameterTypes
+            if (params.size < 3) continue
+
+            var headersIdx = -1
+            var namesAndValuesField: java.lang.reflect.Field? = null
+            for (i in params.indices) {
+                val p = params[i]
+                if (p.isPrimitive || p == String::class.java || Map::class.java.isAssignableFrom(p)) continue
+                val field = p.declaredFields.firstOrNull { it.type == Array<String>::class.java }
+                if (field != null) {
+                    headersIdx = i
+                    field.isAccessible = true
+                    namesAndValuesField = field
+                    break
+                }
+            }
+            if (headersIdx < 0 || namesAndValuesField == null) continue
+
+            val headersClass = params[headersIdx]
+            val headersCtor = headersClass.declaredConstructors.firstOrNull {
+                it.parameterTypes.size == 1 && it.parameterTypes[0] == Array<String>::class.java
+            }?.apply { isAccessible = true }
+            val capturedHeadersIdx = headersIdx
+            val capturedField = namesAndValuesField
+
+            XposedBridge.hookMethod(ctor, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (!AntiCensorConfig.enabled) return
+                    var urlStr: String? = null
+                    val arg0 = param.args.getOrNull(0)?.toString()
+                    if (arg0 != null && arg0.contains("://")) {
+                        urlStr = arg0
+                    } else {
+                        for (arg in param.args) {
+                            val s = arg?.toString() ?: continue
+                            if (s.contains("://")) {
+                                urlStr = s
+                                break
+                            }
+                        }
+                    }
+                    if (urlStr == null) return
+                    if (!urlStr.contains("s3.spb.sprinthost.ru") &&
+                        !urlStr.contains("raw.githubusercontent.com")
+                    ) {
+                        return
+                    }
+
+                    val headersObj = param.args.getOrNull(capturedHeadersIdx) ?: return
+                    val arr = try {
+                        capturedField.get(headersObj) as? Array<*> ?: return
+                    } catch (_: Throwable) {
+                        return
+                    }
+
+                    var hasAuth = false
+                    var i = 0
+                    while (i + 1 < arr.size) {
+                        val key = arr[i] as? String
+                        if (key != null && key.equals("Authorization", ignoreCase = true)) {
+                            hasAuth = true
+                            break
+                        }
+                        i += 2
+                    }
+                    if (!hasAuth) return
+
+                    val kept = ArrayList<String>(arr.size)
+                    i = 0
+                    while (i + 1 < arr.size) {
+                        val key = arr[i] as? String
+                        val value = arr[i + 1] as? String
+                        if (key != null && value != null && !key.equals("Authorization", ignoreCase = true)) {
+                            kept.add(key)
+                            kept.add(value)
+                        }
+                        i += 2
+                    }
+                    val filtered = kept.toTypedArray()
+                    try {
+                        if (headersCtor != null) {
+                            param.args[capturedHeadersIdx] = headersCtor.newInstance(filtered)
+                        } else {
+                            capturedField.set(headersObj, filtered)
+                        }
+                        Log.i(TAG, "AntiCensor: stripped Authorization for $urlStr")
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "AntiCensor: failed to strip Authorization: ${t.message}")
+                    }
+                }
+            })
+            hooked++
+        }
+        Log.i(TAG, "AntiCensor: hookS3AuthStrip installed ($hooked)")
+    }
+
+    internal fun syntheticLyricId(trackId: String): Int {
+        val parsed = trackId.toLongOrNull() ?: return 1
+        val mod = (parsed % 1_000_000_000L).toInt()
+        return if (mod > 0) mod else 1
+    }
+
     private fun copyCipherArgs(args: Array<Any?>): Any {
         val first = args[0]
         if (first is ByteBuffer) {
@@ -365,36 +497,36 @@ object AntiCensorHooks {
                 val lyr = AntiCensorCatalog.lyricsOf(trackId)
                 if (lyr != null) {
                     Log.i(TAG, "AntiCensor: rescuing lyrics for track $trackId after HTTP $code -> ${lyr.url}")
-                    return buildSyntheticLyrics(lyr.url)
+                    return buildSyntheticLyrics(trackId, lyr.url)
                 }
             }
         }
         return emptyFor(rawWithUrl)
     }
 
-    private fun buildSyntheticLyrics(downloadUrl: String): String {
+    private fun buildSyntheticLyrics(trackId: String, downloadUrl: String): String {
         val payload = JSONObject()
             .put("downloadUrl", downloadUrl)
-            .put("lyricId", 0)
-            .put("externalLyricId", "")
+            .put("lyricId", syntheticLyricId(trackId))
+            .put("externalLyricId", trackId)
             .put("writers", JSONArray())
             .put(
                 "major",
                 JSONObject()
-                    .put("id", 0)
+                    .put("id", 560)
                     .put("name", "F_ckCensor")
                     .put("prettyName", "F_ckCensor")
             )
-        val root = JSONObject(payload.toString())
-        root.put(
-            "invocationInfo",
-            JSONObject()
-                .put("hostname", "fkc")
-                .put("req-id", "fkc")
-                .put("exec-duration-millis", 0)
-        )
-        root.put("result", payload)
-        return root.toString()
+        return JSONObject()
+            .put(
+                "invocationInfo",
+                JSONObject()
+                    .put("hostname", "fkc")
+                    .put("req-id", "fkc")
+                    .put("exec-duration-millis", 0)
+            )
+            .put("result", payload)
+            .toString()
     }
 
     private fun buildSyntheticFileInfo(trackId: String, replacementUrl: String): String {

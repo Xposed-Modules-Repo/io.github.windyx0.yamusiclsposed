@@ -33,6 +33,13 @@ object AntiCensorCacheCleaner {
                     }
                 }
             }
+
+            for (name in files) {
+                if (!name.startsWith("ymusic.sqlite_")) continue
+                val uid = name.substring(14)
+                if (!uid.matches(Regex("[0-9]+"))) continue
+                enableCachedLyricsFlagsOnStartup(File(dbDir, name))
+            }
         } catch (e: Throwable) {
             Log.e(TAG, "AntiCensorCacheCleaner error: ${e.message}")
         }
@@ -121,6 +128,101 @@ object AntiCensorCacheCleaner {
                 db?.close()
             } catch (_: Throwable) {
             }
+        }
+    }
+
+    private fun enableCachedLyricsFlagsOnStartup(dbFile: File) {
+        if (!dbFile.isFile) return
+        val toUpdate = ArrayList<Pair<String, Int>>()
+        var readDb: SQLiteDatabase? = null
+        try {
+            readDb = SQLiteDatabase.openDatabase(
+                dbFile.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY
+            )
+            if (!hasTable(readDb, "track")) return
+            if (!hasColumn(readDb, "track", "original_id") ||
+                !hasColumn(readDb, "track", "lyrics_available") ||
+                !hasColumn(readDb, "track", "txt_lyrics_available") ||
+                !hasColumn(readDb, "track", "sync_lyrics_available")
+            ) {
+                return
+            }
+
+            val cursor = readDb.rawQuery(
+                "SELECT original_id, lyrics_available, txt_lyrics_available, sync_lyrics_available FROM track",
+                null
+            )
+            try {
+                while (cursor.moveToNext()) {
+                    val origId = cursor.getString(0) ?: continue
+                    val lyr = AntiCensorCatalog.lyricsOf(origId) ?: continue
+                    val lyrAvail = cursor.getInt(1)
+                    val txtAvail = cursor.getInt(2)
+                    val syncAvail = cursor.getInt(3)
+                    val syncVal = if (lyr.isSync) 1 else 0
+                    if (lyrAvail == 0 || txtAvail == 0 || syncAvail != syncVal) {
+                        toUpdate.add(origId to syncVal)
+                    }
+                }
+            } finally {
+                cursor.close()
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "AntiCensorCacheCleaner: failed to scan lyrics flags in ${dbFile.name}: ${e.message}")
+            return
+        } finally {
+            try {
+                readDb?.close()
+            } catch (_: Throwable) {
+            }
+        }
+
+        if (toUpdate.isEmpty()) return
+
+        var writeDb: SQLiteDatabase? = null
+        try {
+            writeDb = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, OPEN_FLAGS_RW_WAL)
+            writeDb.beginTransaction()
+            try {
+                val stmt = writeDb.compileStatement(
+                    "UPDATE track SET lyrics_available = 1, txt_lyrics_available = 1, sync_lyrics_available = ? WHERE original_id = ?"
+                )
+                try {
+                    for ((origId, syncVal) in toUpdate) {
+                        stmt.clearBindings()
+                        stmt.bindLong(1, syncVal.toLong())
+                        stmt.bindString(2, origId)
+                        stmt.executeUpdateDelete()
+                    }
+                } finally {
+                    stmt.close()
+                }
+                writeDb.setTransactionSuccessful()
+            } finally {
+                writeDb.endTransaction()
+            }
+            Log.i(TAG, "AntiCensorCacheCleaner: enabled lyrics flags for ${toUpdate.size} cached tracks in ${dbFile.name}")
+        } catch (e: Throwable) {
+            Log.e(TAG, "AntiCensorCacheCleaner: failed to update lyrics flags in ${dbFile.name}: ${e.message}")
+        } finally {
+            try {
+                writeDb?.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun hasColumn(db: SQLiteDatabase, tableName: String, colName: String): Boolean {
+        val c = db.rawQuery("PRAGMA table_info($tableName)", null)
+        return try {
+            while (c.moveToNext()) {
+                if (c.getString(1) == colName) return true
+            }
+            false
+        } finally {
+            c.close()
         }
     }
 

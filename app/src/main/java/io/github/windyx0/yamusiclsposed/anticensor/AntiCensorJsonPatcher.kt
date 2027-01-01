@@ -39,15 +39,27 @@ object AntiCensorJsonPatcher {
                 val trackId = lm.group(1)
                 val lyr = AntiCensorCatalog.lyricsOf(trackId)
                 if (lyr != null) {
-                    val target = value.optJSONObject("result") ?: value
+                    value.remove("error")
+                    if (!value.has("invocationInfo")) {
+                        value.put(
+                            "invocationInfo",
+                            JSONObject()
+                                .put("hostname", "fkc")
+                                .put("req-id", "fkc")
+                                .put("exec-duration-millis", 0)
+                        )
+                    }
+                    val target = value.optJSONObject("result") ?: JSONObject().also {
+                        value.put("result", it)
+                    }
                     target.put("downloadUrl", lyr.url)
-                    target.put("lyricId", 0)
-                    target.put("externalLyricId", "")
+                    target.put("lyricId", AntiCensorHooks.syntheticLyricId(trackId))
+                    target.put("externalLyricId", trackId)
                     target.put("writers", JSONArray())
                     target.put(
                         "major",
                         JSONObject()
-                            .put("id", 0)
+                            .put("id", 560)
                             .put("name", "F_ckCensor")
                             .put("prettyName", "F_ckCensor")
                     )
