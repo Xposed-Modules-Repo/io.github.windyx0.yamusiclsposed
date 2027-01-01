@@ -743,7 +743,7 @@ class MainHook : IXposedHookLoadPackage, IXposedHookZygoteInit {
                         val app = param.thisObject as? Application ?: return
                         appContext = app
                         injectModuleAssets(app)
-                        if (app.packageName == "ru.yandex.music") {
+                        if (lpparam.processName == "ru.yandex.music") {
                             AntiCensorHooks.onApplicationCreate(app)
                         }
                         thread {

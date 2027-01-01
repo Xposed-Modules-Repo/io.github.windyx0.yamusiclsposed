@@ -9,7 +9,14 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.regex.Pattern
+import kotlin.math.abs
+
+data class LyricsEntry(
+    val url: String,
+    val isSync: Boolean
+)
 
 data class ArtistInsertion(
     val releaseId: String,
@@ -57,6 +64,7 @@ object AntiCensorCatalog {
     private const val PRIMARY_URL = "https://s3.spb.sprinthost.ru/s3-1030490/list_v2.json"
     private const val FALLBACK_URL = "https://raw.githubusercontent.com/fcensor-data/FkCensorData/refs/heads/main/list_v2.json"
     private const val CACHE_FILE_NAME = "fkc_list_v2.json"
+    private const val ALIAS_CACHE_FILE_NAME = "fkc_aliases.json"
     private const val SYNC_INTERVAL_MS = 600_000L
 
     private val CONSTRAINT_PATTERN = Pattern.compile("^(>=|<=|!=|[><=^~])?\\s*(\\d+(?:\\.\\d+)*)$")
@@ -67,15 +75,175 @@ object AntiCensorCatalog {
     @Volatile private var isLoading: Boolean = false
     @Volatile private var lastError: String? = null
     @Volatile private var started: Boolean = false
+    @Volatile private var aliasCacheFile: File? = null
+
+    private val aliases = ConcurrentHashMap<String, String>()
+    private val noTwinCache: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     fun urlFor(trackId: String?): String? {
         if (!AntiCensorConfig.enabled || trackId.isNullOrBlank()) return null
-        return urls[trackId.substringBefore(':')]
+        val cleanId = trackId.substringBefore(':')
+        return urls[cleanId] ?: aliases[cleanId]?.let { urls[it] }
     }
 
     fun rawUrlFor(trackId: String?): String? {
         if (trackId.isNullOrBlank()) return null
-        return urls[trackId.substringBefore(':')]
+        val cleanId = trackId.substringBefore(':')
+        return urls[cleanId] ?: aliases[cleanId]?.let { urls[it] }
+    }
+
+    fun lyricsOf(trackId: String?): LyricsEntry? {
+        if (!AntiCensorConfig.enabled || trackId.isNullOrBlank()) return null
+        val cleanId = trackId.substringBefore(':')
+        val currentMeta = meta
+        val trackObj = currentMeta.tracks[cleanId]
+            ?: aliases[cleanId]?.let { currentMeta.tracks[it] }
+            ?: return null
+        val fc = trackObj.optJSONObject("__fckCensor") ?: return null
+        val raw = fc.optString("lyrics", "").trim()
+        if (raw.isEmpty()) return null
+        val fullUrl = httpsify(raw)
+        val isSync = fullUrl.substringBefore('?').lowercase().endsWith(".lrc")
+        return LyricsEntry(fullUrl, isSync)
+    }
+
+    fun resolveBlockedTwin(
+        trackId: String,
+        title: String,
+        artistIds: Set<String>,
+        artistNames: Set<String>,
+        durationMs: Long
+    ): String? {
+        if (!AntiCensorConfig.enabled || trackId.isBlank() || title.isBlank()) return null
+        val cleanId = trackId.substringBefore(':')
+        urlFor(cleanId)?.let { return it }
+        if (noTwinCache.contains(cleanId) || urls.isEmpty()) return null
+
+        val cleanTitle = title.removeSuffix(" *").trim()
+        val targetTitle = AntiCensorSearch.norm(cleanTitle)
+        if (targetTitle.isEmpty()) return null
+        val normArtists = artistNames.map { AntiCensorSearch.norm(it) }.filter { it.isNotEmpty() }.toSet()
+        if (artistIds.isEmpty() && normArtists.isEmpty()) return null
+
+        val queries = ArrayList<String>(2)
+        queries.add(cleanTitle)
+        if (artistNames.isNotEmpty()) {
+            val combined = "${artistNames.first().trim()} $cleanTitle".trim()
+            if (combined != cleanTitle) queries.add(combined)
+        }
+
+        val currentUrls = urls
+        for (query in queries) {
+            val results = searchUnauth(query) ?: continue
+            for (i in 0 until results.length()) {
+                val cand = results.optJSONObject(i) ?: continue
+                val candId = cand.opt("id")?.toString()?.substringBefore(':') ?: continue
+                if (candId.isEmpty() || candId == cleanId) continue
+                val replacementUrl = currentUrls[candId] ?: continue
+
+                val candTitleNorm = AntiCensorSearch.norm(cand.optString("title", ""))
+                if (candTitleNorm != targetTitle) continue
+
+                val candArtists = cand.optJSONArray("artists") ?: continue
+                var artistMatch = false
+                for (j in 0 until candArtists.length()) {
+                    val a = candArtists.optJSONObject(j) ?: continue
+                    val aid = a.opt("id")?.toString()?.substringBefore(':') ?: ""
+                    val aName = AntiCensorSearch.norm(a.optString("name", ""))
+                    if ((aid.isNotEmpty() && artistIds.contains(aid)) ||
+                        (aName.isNotEmpty() && normArtists.contains(aName))
+                    ) {
+                        artistMatch = true
+                        break
+                    }
+                }
+                if (!artistMatch) continue
+
+                val candDur = cand.optLong("durationMs", 0L)
+                if (candDur > 0L && durationMs > 0L && abs(candDur - durationMs) > 15_000L) continue
+
+                aliases[cleanId] = candId
+                saveAliasesAsync()
+                Log.i(TAG, "AntiCensor: resolved blocked twin $cleanId -> $candId")
+                return replacementUrl
+            }
+        }
+
+        noTwinCache.add(cleanId)
+        return null
+    }
+
+    private fun searchUnauth(query: String): JSONArray? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val encoded = URLEncoder.encode(query, "UTF-8")
+            val url = URL("https://api.music.yandex.net/search?text=$encoded&type=track&page=0")
+            conn = url.openConnection() as HttpURLConnection
+            conn.connectTimeout = 2500
+            conn.readTimeout = 3000
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0")
+            if (conn.responseCode in 200..299) {
+                val text = conn.inputStream.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var n: Int
+                    while (input.read(buf).also { n = it } != -1) {
+                        out.write(buf, 0, n)
+                    }
+                    out.toString("UTF-8")
+                }
+                JSONObject(text).optJSONObject("result")?.optJSONObject("tracks")?.optJSONArray("results")
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try {
+                conn?.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun loadAliases(file: File) {
+        if (!file.isFile || file.length() == 0L) return
+        try {
+            val json = JSONObject(file.readText(Charsets.UTF_8))
+            val keys = json.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = json.optString(k, "")
+                if (k.isNotEmpty() && v.isNotEmpty()) {
+                    aliases[k] = v
+                }
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "AntiCensor: failed to load aliases: ${e.message}")
+        }
+    }
+
+    private fun saveAliasesAsync() {
+        val file = aliasCacheFile ?: return
+        Thread({
+            try {
+                val json = JSONObject()
+                for ((k, v) in aliases) {
+                    json.put(k, v)
+                }
+                val tmp = File(file.parentFile, "$ALIAS_CACHE_FILE_NAME.tmp")
+                tmp.writeText(json.toString(), Charsets.UTF_8)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(json.toString(), Charsets.UTF_8)
+                    tmp.delete()
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "AntiCensor: failed to save aliases: ${e.message}")
+            }
+        }, "fkc-save-aliases").apply {
+            isDaemon = true
+            start()
+        }
     }
 
     fun getMeta(): MetaData = meta
@@ -97,6 +265,9 @@ object AntiCensorCatalog {
         }
         val appCtx = context.applicationContext ?: context
         val cacheFile = File(appCtx.cacheDir, CACHE_FILE_NAME)
+        val aFile = File(appCtx.cacheDir, ALIAS_CACHE_FILE_NAME)
+        aliasCacheFile = aFile
+        loadAliases(aFile)
 
         if (cacheFile.isFile && cacheFile.length() > 0L) {
             try {
@@ -131,6 +302,9 @@ object AntiCensorCatalog {
     fun refreshNow(context: Context): Boolean {
         val appCtx = context.applicationContext ?: context
         val cacheFile = File(appCtx.cacheDir, CACHE_FILE_NAME)
+        val aFile = File(appCtx.cacheDir, ALIAS_CACHE_FILE_NAME)
+        aliasCacheFile = aFile
+        loadAliases(aFile)
         val ok = fetchAndApply(appCtx, cacheFile)
         if (ok && AntiCensorConfig.enabled) {
             try {

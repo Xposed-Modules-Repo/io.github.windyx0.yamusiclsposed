@@ -23,6 +23,7 @@ object AntiCensorHooks {
 
     private val TRACK_ID_PATTERN = Pattern.compile("[?&]trackId=(\\d+)")
     private val ARTIST_EMPTY_PATH = Pattern.compile("artists/[0-9]+/(tracks|blocks/artist-albums|direct-albums|safe-direct-albums)")
+    private val LYRICS_PATH_PATTERN = Pattern.compile("^tracks/([0-9]+)/lyrics$")
 
     val lastUrl = ThreadLocal<String>()
     private val pendingBody = ThreadLocal<String>()
@@ -242,7 +243,8 @@ object AntiCensorHooks {
                         url.contains("/artists/") ||
                             url.contains("collection/sync") ||
                             url.contains("/search") ||
-                            url.contains("/albums/")
+                            url.contains("/albums/") ||
+                            url.contains("/lyrics")
                         )
                     )
 
@@ -359,7 +361,49 @@ object AntiCensorHooks {
             Log.i(TAG, "AntiCensor: rescuing track $trackId after HTTP $code")
             return buildSyntheticFileInfo(trackId, replacementUrl)
         }
+        val cleaned = if (rawWithUrl.contains("url=")) {
+            rawWithUrl.substringAfter("url=").substringBefore(',').substringBefore('}')
+        } else {
+            rawWithUrl
+        }
+        val path = AntiCensorArtistPatcher.pathOf(cleaned)
+        if (path != null) {
+            val lm = LYRICS_PATH_PATTERN.matcher(path)
+            if (lm.matches()) {
+                val trackId = lm.group(1)
+                val lyr = AntiCensorCatalog.lyricsOf(trackId)
+                if (lyr != null) {
+                    Log.i(TAG, "AntiCensor: rescuing lyrics for track $trackId after HTTP $code -> ${lyr.url}")
+                    return buildSyntheticLyrics(lyr.url)
+                }
+            }
+        }
         return emptyFor(rawWithUrl)
+    }
+
+    private fun buildSyntheticLyrics(downloadUrl: String): String {
+        val payload = JSONObject()
+            .put("downloadUrl", downloadUrl)
+            .put("lyricId", 0)
+            .put("externalLyricId", "")
+            .put("writers", JSONArray())
+            .put(
+                "major",
+                JSONObject()
+                    .put("id", 0)
+                    .put("name", "F_ckCensor")
+                    .put("prettyName", "F_ckCensor")
+            )
+        val root = JSONObject(payload.toString())
+        root.put(
+            "invocationInfo",
+            JSONObject()
+                .put("hostname", "fkc")
+                .put("req-id", "fkc")
+                .put("exec-duration-millis", 0)
+        )
+        root.put("result", payload)
+        return root.toString()
     }
 
     private fun buildSyntheticFileInfo(trackId: String, replacementUrl: String): String {

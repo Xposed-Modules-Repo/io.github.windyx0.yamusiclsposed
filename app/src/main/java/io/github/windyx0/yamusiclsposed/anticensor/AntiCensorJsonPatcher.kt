@@ -9,6 +9,7 @@ import java.util.regex.Pattern
 object AntiCensorJsonPatcher {
     private const val TAG = "YaMusicLsposed"
     private val ALBUM_WITH_TRACKS_PATTERN = Pattern.compile("^albums/([0-9]+)/with-tracks$")
+    private val TRACK_LYRICS_PATTERN = Pattern.compile("^tracks/([0-9]+)/lyrics$")
 
     fun interesting(body: String): Boolean {
         return body.length > 2 && (
@@ -16,7 +17,8 @@ object AntiCensorJsonPatcher {
                 body.contains("\"albums\"") ||
                 body.contains("\"trackCount\"") ||
                 body.contains("\"volumes\"") ||
-                body.contains("not-found")
+                body.contains("not-found") ||
+                (body.contains("\"downloadUrl\"") && body.contains("\"lyricId\""))
             )
     }
 
@@ -30,7 +32,33 @@ object AntiCensorJsonPatcher {
         }
         if (value !is JSONObject && value !is JSONArray) return null
 
+        val path = AntiCensorArtistPatcher.pathOf(url)
+        if (path != null && value is JSONObject) {
+            val lm = TRACK_LYRICS_PATTERN.matcher(path)
+            if (lm.matches()) {
+                val trackId = lm.group(1)
+                val lyr = AntiCensorCatalog.lyricsOf(trackId)
+                if (lyr != null) {
+                    val target = value.optJSONObject("result") ?: value
+                    target.put("downloadUrl", lyr.url)
+                    target.put("lyricId", 0)
+                    target.put("externalLyricId", "")
+                    target.put("writers", JSONArray())
+                    target.put(
+                        "major",
+                        JSONObject()
+                            .put("id", 0)
+                            .put("name", "F_ckCensor")
+                            .put("prettyName", "F_ckCensor")
+                    )
+                    Log.i(TAG, "AntiCensor: replaced lyrics for track $trackId -> ${lyr.url}")
+                    return value.toString()
+                }
+            }
+        }
+
         val changed = intArrayOf(0)
+        val twinBudget = intArrayOf(4)
         try {
             if (AntiCensorArtistPatcher.route(url, value, meta)) {
                 changed[0]++
@@ -39,7 +67,6 @@ object AntiCensorJsonPatcher {
             Log.e(TAG, "AntiCensorJsonPatcher artist route error: ${e.message}")
         }
 
-        val path = AntiCensorArtistPatcher.pathOf(url)
         if (path == "collection/sync" && value is JSONObject) {
             try {
                 val inner = value.optJSONObject("result") ?: value
@@ -86,25 +113,31 @@ object AntiCensorJsonPatcher {
             }
         }
 
-        walk(value, 0, meta, changed)
+        walk(value, 0, meta, changed, twinBudget)
         return if (changed[0] > 0) value.toString() else null
     }
 
-    private fun walk(node: Any?, depth: Int, meta: MetaData, changed: IntArray) {
+    private fun walk(node: Any?, depth: Int, meta: MetaData, changed: IntArray, twinBudget: IntArray) {
         if (node == null || depth > 14) return
         if (node is JSONArray) {
             for (i in 0 until node.length()) {
-                walk(node.opt(i), depth + 1, meta, changed)
+                walk(node.opt(i), depth + 1, meta, changed, twinBudget)
             }
             return
         }
         if (node !is JSONObject) return
 
+        var isAlbumWithVolumes = false
         if (node.has("id") && !node.isNull("id")) {
             try {
                 when {
-                    isTrackDto(node) -> if (applyTrack(node, meta)) changed[0]++
-                    isAlbumDto(node) || isGoneAlbum(node, meta) -> if (applyAlbum(node, meta)) changed[0]++
+                    isTrackDto(node) -> if (applyTrack(node, meta, twinBudget)) changed[0]++
+                    isAlbumDto(node) || isGoneAlbum(node, meta) -> {
+                        if (applyAlbum(node, meta)) changed[0]++
+                        if (isAlbumDto(node) && node.optJSONArray("volumes") != null) {
+                            isAlbumWithVolumes = true
+                        }
+                    }
                     isArtistDto(node) -> if (applyArtist(node, meta)) changed[0]++
                 }
             } catch (e: Throwable) {
@@ -116,14 +149,22 @@ object AntiCensorJsonPatcher {
         while (keys.hasNext()) {
             val child = node.opt(keys.next())
             if (child is JSONObject || child is JSONArray) {
-                walk(child, depth + 1, meta, changed)
+                walk(child, depth + 1, meta, changed, twinBudget)
+            }
+        }
+
+        if (isAlbumWithVolumes) {
+            try {
+                if (unblockAlbumIfHasReplacedTrack(node)) changed[0]++
+            } catch (e: Throwable) {
+                Log.e(TAG, "AntiCensorJsonPatcher album unblock error: ${e.message}")
             }
         }
     }
 
     fun applyTrackObject(track: JSONObject, meta: MetaData) {
         try {
-            applyTrack(track, meta)
+            applyTrack(track, meta, intArrayOf(0))
         } catch (_: Throwable) {
         }
     }
@@ -135,11 +176,70 @@ object AntiCensorJsonPatcher {
         }
     }
 
-    private fun applyTrack(track: JSONObject, meta: MetaData): Boolean {
+    private fun unblockAlbumIfHasReplacedTrack(album: JSONObject): Boolean {
+        val volumes = album.optJSONArray("volumes") ?: return false
+        var hasReplaced = false
+        var totalTracks = 0
+        for (i in 0 until volumes.length()) {
+            val vol = volumes.optJSONArray(i) ?: continue
+            totalTracks += vol.length()
+            for (j in 0 until vol.length()) {
+                val t = vol.optJSONObject(j) ?: continue
+                if (t.optBoolean("available", false) && AntiCensorCatalog.urlFor(idOf(t)) != null) {
+                    hasReplaced = true
+                }
+            }
+        }
+        if (!hasReplaced) return false
+
+        val needsUnblock = !album.optBoolean("available", true) ||
+            !album.optBoolean("availableForPremiumUsers", true) ||
+            !album.optBoolean("availableForMobile", true) ||
+            album.has("error") ||
+            album.optInt("trackCount", 0) == 0 ||
+            hasBlockingModalDisclaimer(album)
+        if (!needsUnblock) return false
+
+        album.put("available", true)
+        album.put("availableForPremiumUsers", true)
+        album.put("availableForMobile", true)
+        album.remove("error")
+        stripBlockingDisclaimers(album)
+        if (album.optInt("trackCount", 0) == 0 && totalTracks > 0) {
+            album.put("trackCount", totalTracks)
+        }
+        return true
+    }
+
+    private fun applyTrack(track: JSONObject, meta: MetaData, twinBudget: IntArray): Boolean {
         val id = idOf(track)
         val rawSpoof = meta.tracks[id]
         val spoof = withoutMeta(rawSpoof)
-        val hasReplacement = AntiCensorCatalog.urlFor(id) != null
+        var replacementUrl = AntiCensorCatalog.urlFor(id)
+        if (replacementUrl == null && twinBudget[0] > 0) {
+            val blocked = !track.optBoolean("available", true) ||
+                track.has("error") ||
+                hasBlockingModalDisclaimer(track)
+            if (blocked) {
+                twinBudget[0]--
+                val title = track.optString("title", "")
+                val artistIds = HashSet<String>()
+                val artistNames = HashSet<String>()
+                val aArr = track.optJSONArray("artists")
+                if (aArr != null) {
+                    for (i in 0 until aArr.length()) {
+                        val a = aArr.optJSONObject(i) ?: continue
+                        val aid = a.opt("id")?.toString()?.substringBefore(':') ?: ""
+                        if (aid.isNotEmpty()) artistIds.add(aid)
+                        val name = a.optString("name", "").trim()
+                        if (name.isNotEmpty()) artistNames.add(name)
+                    }
+                }
+                val durationMs = track.optLong("durationMs", 0L)
+                replacementUrl = AntiCensorCatalog.resolveBlockedTwin(id, title, artistIds, artistNames, durationMs)
+            }
+        }
+        val hasReplacement = replacementUrl != null
         var changed = false
 
         if (spoof.length() > 0 || hasReplacement) {
@@ -149,9 +249,24 @@ object AntiCensorJsonPatcher {
             if (assign(track, spoof)) changed = true
         }
 
-        if (hasReplacement && (!track.optBoolean("available", true) || track.has("error"))) {
-            track.put("available", true)
-            track.remove("error")
+        if (hasReplacement) {
+            if (!track.optBoolean("available", true) || !track.optBoolean("availableForPremiumUsers", true) || track.has("error")) {
+                track.put("available", true)
+                track.put("availableForPremiumUsers", true)
+                track.remove("error")
+                changed = true
+            }
+        }
+
+        val lyr = AntiCensorCatalog.lyricsOf(id)
+        if (lyr != null) {
+            track.put("lyricsAvailable", true)
+            track.put(
+                "lyricsInfo",
+                JSONObject()
+                    .put("hasAvailableTextLyrics", true)
+                    .put("hasAvailableSyncLyrics", lyr.isSync)
+            )
             changed = true
         }
 
@@ -214,6 +329,18 @@ object AntiCensorJsonPatcher {
         if (albums != null) {
             for (i in 0 until albums.length()) {
                 val a = albums.optJSONObject(i) ?: continue
+                if (hasReplacement) {
+                    if (!a.optBoolean("available", true) || !a.optBoolean("availableForPremiumUsers", true) ||
+                        !a.optBoolean("availableForMobile", true) || a.has("error") || hasBlockingModalDisclaimer(a)
+                    ) {
+                        a.put("available", true)
+                        a.put("availableForPremiumUsers", true)
+                        a.put("availableForMobile", true)
+                        a.remove("error")
+                        stripBlockingDisclaimers(a)
+                        changed = true
+                    }
+                }
                 if (applyAlbum(a, meta)) {
                     shouldInheritAlbum = true
                     changed = true
@@ -255,32 +382,78 @@ object AntiCensorJsonPatcher {
         }
 
         if (hasReplacement && track.optBoolean("available", false)) {
-            val disclaimers = track.optJSONArray("disclaimers")
-            if (disclaimers != null && disclaimers.length() > 0) {
-                val remaining = ArrayList<Any>()
-                var removedAny = false
-                for (i in 0 until disclaimers.length()) {
-                    val item = disclaimers.opt(i) ?: continue
-                    if (item.toString().contains(AntiCensorConfig.RKN_DISCLAIMER)) {
-                        removedAny = true
+            if (stripBlockingDisclaimers(track)) {
+                changed = true
+            }
+        }
+
+        return changed
+    }
+
+    private fun isBlockingDisclaimer(item: Any?): Boolean {
+        val s = item?.toString() ?: return false
+        return s == "modal" || s.startsWith("modal:") || s.contains(AntiCensorConfig.RKN_DISCLAIMER)
+    }
+
+    private fun hasBlockingModalDisclaimer(obj: JSONObject): Boolean {
+        val arr = obj.optJSONArray("disclaimers")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                if (isBlockingDisclaimer(arr.opt(i))) return true
+            }
+        }
+        val crArr = obj.optJSONObject("contentRestrictions")?.optJSONArray("disclaimers")
+        if (crArr != null) {
+            for (i in 0 until crArr.length()) {
+                if (isBlockingDisclaimer(crArr.opt(i))) return true
+            }
+        }
+        return false
+    }
+
+    private fun stripBlockingDisclaimers(obj: JSONObject): Boolean {
+        var changed = false
+        val arr = obj.optJSONArray("disclaimers")
+        if (arr != null && arr.length() > 0) {
+            val out = JSONArray()
+            var removed = false
+            for (i in 0 until arr.length()) {
+                val item = arr.opt(i) ?: continue
+                if (isBlockingDisclaimer(item)) {
+                    removed = true
+                } else {
+                    out.put(item)
+                }
+            }
+            if (removed) {
+                obj.put("disclaimers", out)
+                changed = true
+            }
+        }
+        val cr = obj.optJSONObject("contentRestrictions")
+        if (cr != null) {
+            if (cr.has("available") && !cr.optBoolean("available", true)) {
+                cr.put("available", true)
+                changed = true
+            }
+            val crArr = cr.optJSONArray("disclaimers")
+            if (crArr != null && crArr.length() > 0) {
+                val out = JSONArray()
+                var removed = false
+                for (i in 0 until crArr.length()) {
+                    val item = crArr.opt(i) ?: continue
+                    if (isBlockingDisclaimer(item)) {
+                        removed = true
                     } else {
-                        remaining.add(item)
+                        out.put(item)
                     }
                 }
-                if (removedAny) {
-                    val hasOtherModal = remaining.any { it.toString().startsWith("modal:") }
-                    val finalArr = JSONArray()
-                    for (item in remaining) {
-                        if (hasOtherModal || item.toString() != "modal") {
-                            finalArr.put(item)
-                        }
-                    }
-                    track.put("disclaimers", finalArr)
+                if (removed) {
+                    cr.put("disclaimers", out)
                     changed = true
                 }
             }
         }
-
         return changed
     }
 
@@ -495,6 +668,7 @@ object AntiCensorJsonPatcher {
         val titleRaw = t.optString("title", "Без названия")
         val title = if (AntiCensorConfig.markReplacedTitles) markReplacementTitle(titleRaw) else titleRaw
 
+        val lyr = AntiCensorCatalog.lyricsOf(id)
         return JSONObject()
             .put("id", id.toLongOrNull() ?: id)
             .put("realId", id)
@@ -511,7 +685,13 @@ object AntiCensorJsonPatcher {
             .put("albums", JSONArray().put(albumObj))
             .put("coverUri", cover)
             .put("ogImage", cover)
-            .put("lyricsAvailable", false)
+            .put("lyricsAvailable", lyr != null)
+            .put(
+                "lyricsInfo",
+                JSONObject()
+                    .put("hasAvailableTextLyrics", lyr != null)
+                    .put("hasAvailableSyncLyrics", lyr?.isSync == true)
+            )
             .put("type", "music")
             .put("rememberPosition", false)
             .put("trackSharingFlag", "COVER_ONLY")

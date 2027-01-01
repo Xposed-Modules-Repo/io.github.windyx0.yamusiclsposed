@@ -185,7 +185,7 @@ object AntiCensorSearch {
     fun merge(url: String?, root: Any, meta: MetaData): Boolean {
         if (root !is JSONObject) return false
         val body = root.optJSONObject("result") ?: root
-        val results = body.optJSONArray("results") ?: return false
+        val results = body.optJSONArray("results")
 
         val page = param(url, "page")
         if (page != null && page != "0") return false
@@ -224,6 +224,32 @@ object AntiCensorSearch {
                 entry.titleNorm.startsWith(queryNorm) -> 1
                 else -> 2
             }
+        }
+
+        if (results == null) {
+            var changed = false
+            if (want("artist")) {
+                val arr = body.optJSONObject("artists")?.optJSONArray("results")
+                if (arr != null && prependEntries(arr, topMatches(index.artists, words, comparator, 3), false)) {
+                    changed = true
+                }
+            }
+            if (want("track")) {
+                val arr = body.optJSONObject("tracks")?.optJSONArray("results")
+                if (arr != null) {
+                    val asString = arr.length() > 0 && arr.optJSONObject(0)?.opt("id") is String
+                    if (prependEntries(arr, topMatches(index.tracks, words, comparator, 10), asString)) {
+                        changed = true
+                    }
+                }
+            }
+            if (want("album")) {
+                val arr = body.optJSONObject("albums")?.optJSONArray("results")
+                if (arr != null && prependEntries(arr, topMatches(index.albums, words, comparator, 5), false)) {
+                    changed = true
+                }
+            }
+            return changed
         }
 
         val trackIdAsString = resultsTrackIdIsString(results)
@@ -280,6 +306,29 @@ object AntiCensorSearch {
         val outArr = JSONArray()
         for (item in merged) outArr.put(item)
         body.put("results", outArr)
+        return true
+    }
+
+    private fun prependEntries(target: JSONArray, entries: List<SearchEntry>, idAsString: Boolean): Boolean {
+        if (entries.isEmpty()) return false
+        val existingIds = HashSet<String>()
+        for (i in 0 until target.length()) {
+            val obj = target.optJSONObject(i) ?: continue
+            existingIds.add(AntiCensorJsonPatcher.idOf(obj))
+        }
+        val toAdd = ArrayList<JSONObject>()
+        for (entry in entries) {
+            if (existingIds.contains(entry.id)) continue
+            val dto = JSONObject(entry.dto.toString())
+            if (idAsString) dto.put("id", entry.id)
+            toAdd.add(dto)
+        }
+        if (toAdd.isEmpty()) return false
+        val existing = ArrayList<Any?>(target.length())
+        for (i in 0 until target.length()) existing.add(target.opt(i))
+        while (target.length() > 0) target.remove(target.length() - 1)
+        for (item in toAdd) target.put(item)
+        for (item in existing) target.put(item)
         return true
     }
 

@@ -31,6 +31,13 @@ object AntiCensorCacheCleaner {
                     }
                 }
             }
+
+            for (name in files) {
+                if (!name.startsWith("ymusic.sqlite_")) continue
+                val uid = name.substring(14)
+                if (!uid.matches(Regex("[0-9]+"))) continue
+                enableCachedLyricsFlags(File(dbDir, name))
+            }
         } catch (e: Throwable) {
             Log.e(TAG, "AntiCensorCacheCleaner error: ${e.message}")
         }
@@ -89,6 +96,70 @@ object AntiCensorCacheCleaner {
                 db?.close()
             } catch (_: Throwable) {
             }
+        }
+    }
+
+    private fun enableCachedLyricsFlags(dbFile: File) {
+        if (!dbFile.isFile) return
+        val metaTracks = AntiCensorCatalog.getMeta().tracks
+        if (metaTracks.isEmpty()) return
+
+        var db: SQLiteDatabase? = null
+        try {
+            db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
+            if (!hasTable(db, "track")) return
+            if (!hasColumn(db, "track", "lyrics_available") ||
+                !hasColumn(db, "track", "txt_lyrics_available") ||
+                !hasColumn(db, "track", "sync_lyrics_available")
+            ) return
+
+            var updated = 0
+            db.beginTransaction()
+            try {
+                val stmt = db.compileStatement(
+                    "UPDATE track SET lyrics_available = 1, txt_lyrics_available = 1, sync_lyrics_available = ? " +
+                        "WHERE (original_id = ? OR real_id = ?) AND (lyrics_available = 0 OR txt_lyrics_available = 0 OR sync_lyrics_available != ?)"
+                )
+                try {
+                    for (trackId in metaTracks.keys) {
+                        val lyr = AntiCensorCatalog.lyricsOf(trackId) ?: continue
+                        val syncVal = if (lyr.isSync) 1L else 0L
+                        stmt.clearBindings()
+                        stmt.bindLong(1, syncVal)
+                        stmt.bindString(2, trackId)
+                        stmt.bindString(3, trackId)
+                        stmt.bindLong(4, syncVal)
+                        updated += stmt.executeUpdateDelete()
+                    }
+                } finally {
+                    stmt.close()
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+            if (updated > 0) {
+                Log.i(TAG, "AntiCensorCacheCleaner: enabled lyrics flags for $updated cached tracks in ${dbFile.name}")
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "AntiCensorCacheCleaner: failed to update lyrics flags in ${dbFile.name}: ${e.message}")
+        } finally {
+            try {
+                db?.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun hasColumn(db: SQLiteDatabase, tableName: String, colName: String): Boolean {
+        val c = db.rawQuery("PRAGMA table_info($tableName)", null)
+        return try {
+            while (c.moveToNext()) {
+                if (c.getString(1) == colName) return true
+            }
+            false
+        } finally {
+            c.close()
         }
     }
 
