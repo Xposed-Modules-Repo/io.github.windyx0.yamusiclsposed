@@ -9,7 +9,7 @@ import java.util.regex.Pattern
 object AntiCensorJsonPatcher {
     private const val TAG = "YaMusicLsposed"
     private val ALBUM_WITH_TRACKS_PATTERN = Pattern.compile("^albums/([0-9]+)/with-tracks$")
-    private val TRACK_LYRICS_PATTERN = Pattern.compile("^tracks/([0-9]+)/lyrics$")
+    private val TRACK_LYRICS_PATTERN = Pattern.compile("^tracks/([0-9]+)(?::[0-9]+)?/lyrics$")
 
     fun interesting(body: String): Boolean {
         return body.length > 2 && (

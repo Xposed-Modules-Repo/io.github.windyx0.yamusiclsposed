@@ -739,13 +739,18 @@ class MainHook : IXposedHookLoadPackage, IXposedHookZygoteInit {
                 lpparam.classLoader,
                 "onCreate",
                 object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val app = param.thisObject as? Application ?: return
+                        appContext = app
+                        if (lpparam.processName == "ru.yandex.music") {
+                            AntiCensorHooks.onApplicationCreate(app)
+                        }
+                    }
+
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val app = param.thisObject as? Application ?: return
                         appContext = app
                         injectModuleAssets(app)
-                        if (lpparam.processName == "ru.yandex.music") {
-                            AntiCensorHooks.onApplicationCreate(app)
-                        }
                         thread {
                             try {
                                 findToken(app)

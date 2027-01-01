@@ -71,6 +71,7 @@ object AntiCensorCatalog {
 
     @Volatile private var urls: Map<String, String> = emptyMap()
     @Volatile private var meta: MetaData = MetaData.EMPTY
+    @Volatile private var lastRawJson: String? = null
     @Volatile private var loadedAt: Long = 0L
     @Volatile private var isLoading: Boolean = false
     @Volatile private var lastError: String? = null
@@ -258,7 +259,11 @@ object AntiCensorCatalog {
         lastError = lastError
     )
 
-    fun start(context: Context, onUpdated: () -> Unit) {
+    fun clearRuntimeCaches() {
+        noTwinCache.clear()
+    }
+
+    fun start(context: Context) {
         synchronized(this) {
             if (started) return
             started = true
@@ -280,14 +285,7 @@ object AntiCensorCatalog {
 
         val syncThread = Thread({
             while (true) {
-                val ok = fetchAndApply(appCtx, cacheFile)
-                if (ok) {
-                    try {
-                        onUpdated()
-                    } catch (e: Throwable) {
-                        Log.e(TAG, "AntiCensor: onUpdated error: ${e.message}")
-                    }
-                }
+                fetchAndApply(appCtx, cacheFile)
                 try {
                     Thread.sleep(SYNC_INTERVAL_MS)
                 } catch (_: InterruptedException) {
@@ -305,15 +303,7 @@ object AntiCensorCatalog {
         val aFile = File(appCtx.cacheDir, ALIAS_CACHE_FILE_NAME)
         aliasCacheFile = aFile
         loadAliases(aFile)
-        val ok = fetchAndApply(appCtx, cacheFile)
-        if (ok && AntiCensorConfig.enabled) {
-            try {
-                AntiCensorCacheCleaner.clean(appCtx)
-            } catch (e: Throwable) {
-                Log.e(TAG, "AntiCensor: cache clean after refresh failed: ${e.message}")
-            }
-        }
-        return ok
+        return fetchAndApply(appCtx, cacheFile)
     }
 
     private fun fetchAndApply(context: Context, cacheFile: File): Boolean {
@@ -326,6 +316,12 @@ object AntiCensorCatalog {
                 sourceLabel = "GitHub"
             }
             if (body != null) {
+                if (body == lastRawJson) {
+                    loadedAt = System.currentTimeMillis()
+                    lastError = null
+                    Log.i(TAG, "AntiCensor: catalog unchanged ($sourceLabel)")
+                    return true
+                }
                 applyJson(body, sourceLabel)
                 try {
                     val tmp = File(cacheFile.parentFile, "$CACHE_FILE_NAME.tmp")
@@ -395,6 +391,7 @@ object AntiCensorCatalog {
         }
         urls = parsedUrls
         meta = parsedMeta
+        lastRawJson = rawJson
         loadedAt = System.currentTimeMillis()
         Log.i(
             TAG,

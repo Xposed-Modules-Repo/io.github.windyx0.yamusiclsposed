@@ -67,7 +67,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 import org.json.JSONObject
-import io.github.windyx0.yamusiclsposed.anticensor.AntiCensorCacheCleaner
 import io.github.windyx0.yamusiclsposed.anticensor.AntiCensorCatalog
 
 import java.io.File
@@ -2078,25 +2077,19 @@ fun YaMusicSettingsScreen(
 
                                                     isCleaningCache = true
 
-                                                    val removed = withContext(Dispatchers.IO) {
+                                                    withContext(Dispatchers.IO) {
 
-                                                        AntiCensorCacheCleaner.clean(activity)
+                                                        AntiCensorCatalog.clearRuntimeCaches()
 
                                                     }
 
                                                     isCleaningCache = false
 
-                                                    val msg = if (removed > 0) {
-
-                                                        "Очищено записей кэша: $removed"
-
-                                                    } else {
-
-                                                        "Кэш уже актуален"
-
-                                                    }
-
-                                                    Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                                                    Toast.makeText(
+                                                        activity,
+                                                        "Кэш антицензуры сброшен. Для очистки кэша треков перезапустите Яндекс Музыку",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
 
                                                 }
 

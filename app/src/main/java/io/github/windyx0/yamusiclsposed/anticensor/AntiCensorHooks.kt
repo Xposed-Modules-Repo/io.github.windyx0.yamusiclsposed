@@ -23,7 +23,7 @@ object AntiCensorHooks {
 
     private val TRACK_ID_PATTERN = Pattern.compile("[?&]trackId=(\\d+)")
     private val ARTIST_EMPTY_PATH = Pattern.compile("artists/[0-9]+/(tracks|blocks/artist-albums|direct-albums|safe-direct-albums)")
-    private val LYRICS_PATH_PATTERN = Pattern.compile("^tracks/([0-9]+)/lyrics$")
+    private val LYRICS_PATH_PATTERN = Pattern.compile("^tracks/([0-9]+)(?::[0-9]+)?/lyrics$")
 
     val lastUrl = ThreadLocal<String>()
     private val pendingBody = ThreadLocal<String>()
@@ -66,18 +66,9 @@ object AntiCensorHooks {
         }
         AntiCensorConfig.init(app)
         AntiCensorLikes.start(app)
-        AntiCensorCatalog.start(app) {
-            if (AntiCensorConfig.enabled) {
-                AntiCensorCacheCleaner.clean(app)
-            }
-        }
-        Thread({
-            if (AntiCensorConfig.enabled) {
-                AntiCensorCacheCleaner.clean(app)
-            }
-        }, "fkc-cache-clean").apply {
-            isDaemon = true
-            start()
+        AntiCensorCatalog.start(app)
+        if (AntiCensorConfig.enabled) {
+            AntiCensorCacheCleaner.cleanOnStartup(app)
         }
     }
 

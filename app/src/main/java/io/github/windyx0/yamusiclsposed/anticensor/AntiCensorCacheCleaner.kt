@@ -7,9 +7,11 @@ import java.io.File
 
 object AntiCensorCacheCleaner {
     private const val TAG = "YaMusicLsposed"
+    private const val OPEN_FLAGS_RW_WAL =
+        SQLiteDatabase.OPEN_READWRITE or SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING
 
     @Synchronized
-    fun clean(context: Context): Int {
+    fun cleanOnStartup(context: Context): Int {
         if (AntiCensorCatalog.size() == 0) return 0
         var totalRemoved = 0
         try {
@@ -31,13 +33,6 @@ object AntiCensorCacheCleaner {
                     }
                 }
             }
-
-            for (name in files) {
-                if (!name.startsWith("ymusic.sqlite_")) continue
-                val uid = name.substring(14)
-                if (!uid.matches(Regex("[0-9]+"))) continue
-                enableCachedLyricsFlags(File(dbDir, name))
-            }
         } catch (e: Throwable) {
             Log.e(TAG, "AntiCensorCacheCleaner error: ${e.message}")
         }
@@ -46,12 +41,16 @@ object AntiCensorCacheCleaner {
 
     private fun cleanUserDb(dbFile: File): List<String> {
         val removed = ArrayList<String>()
-        var db: SQLiteDatabase? = null
+        var readDb: SQLiteDatabase? = null
         try {
-            db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
-            if (!hasTable(db, "tracks_cache")) return removed
+            readDb = SQLiteDatabase.openDatabase(
+                dbFile.absolutePath,
+                null,
+                SQLiteDatabase.OPEN_READONLY
+            )
+            if (!hasTable(readDb, "tracks_cache")) return removed
 
-            val cursor = db.rawQuery("SELECT track_id, uri FROM tracks_cache", null)
+            val cursor = readDb.rawQuery("SELECT track_id, uri FROM tracks_cache", null)
             try {
                 while (cursor.moveToNext()) {
                     val trackId = cursor.getString(0) ?: continue
@@ -66,15 +65,35 @@ object AntiCensorCacheCleaner {
             } finally {
                 cursor.close()
             }
+        } catch (e: Throwable) {
+            Log.e(TAG, "AntiCensorCacheCleaner: failed to scan ${dbFile.name}: ${e.message}")
+            return emptyList()
+        } finally {
+            try {
+                readDb?.close()
+            } catch (_: Throwable) {
+            }
+        }
 
-            for (trackId in removed) {
-                db.delete("tracks_cache", "track_id = ?", arrayOf(trackId))
+        if (removed.isEmpty()) return removed
+
+        var writeDb: SQLiteDatabase? = null
+        try {
+            writeDb = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, OPEN_FLAGS_RW_WAL)
+            writeDb.beginTransaction()
+            try {
+                for (trackId in removed) {
+                    writeDb.delete("tracks_cache", "track_id = ?", arrayOf(trackId))
+                }
+                writeDb.setTransactionSuccessful()
+            } finally {
+                writeDb.endTransaction()
             }
         } catch (e: Throwable) {
             Log.e(TAG, "AntiCensorCacheCleaner: failed to clean ${dbFile.name}: ${e.message}")
         } finally {
             try {
-                db?.close()
+                writeDb?.close()
             } catch (_: Throwable) {
             }
         }
@@ -84,10 +103,16 @@ object AntiCensorCacheCleaner {
     private fun cleanMirrorDb(dbFile: File, trackIds: List<String>) {
         var db: SQLiteDatabase? = null
         try {
-            db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
+            db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, OPEN_FLAGS_RW_WAL)
             if (!hasTable(db, "tracks_cache_mirror")) return
-            for (trackId in trackIds) {
-                db.delete("tracks_cache_mirror", "track_id = ?", arrayOf(trackId))
+            db.beginTransaction()
+            try {
+                for (trackId in trackIds) {
+                    db.delete("tracks_cache_mirror", "track_id = ?", arrayOf(trackId))
+                }
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
             }
         } catch (e: Throwable) {
             Log.e(TAG, "AntiCensorCacheCleaner: failed to clean mirror ${dbFile.name}: ${e.message}")
@@ -96,70 +121,6 @@ object AntiCensorCacheCleaner {
                 db?.close()
             } catch (_: Throwable) {
             }
-        }
-    }
-
-    private fun enableCachedLyricsFlags(dbFile: File) {
-        if (!dbFile.isFile) return
-        val metaTracks = AntiCensorCatalog.getMeta().tracks
-        if (metaTracks.isEmpty()) return
-
-        var db: SQLiteDatabase? = null
-        try {
-            db = SQLiteDatabase.openDatabase(dbFile.absolutePath, null, SQLiteDatabase.OPEN_READWRITE)
-            if (!hasTable(db, "track")) return
-            if (!hasColumn(db, "track", "lyrics_available") ||
-                !hasColumn(db, "track", "txt_lyrics_available") ||
-                !hasColumn(db, "track", "sync_lyrics_available")
-            ) return
-
-            var updated = 0
-            db.beginTransaction()
-            try {
-                val stmt = db.compileStatement(
-                    "UPDATE track SET lyrics_available = 1, txt_lyrics_available = 1, sync_lyrics_available = ? " +
-                        "WHERE (original_id = ? OR real_id = ?) AND (lyrics_available = 0 OR txt_lyrics_available = 0 OR sync_lyrics_available != ?)"
-                )
-                try {
-                    for (trackId in metaTracks.keys) {
-                        val lyr = AntiCensorCatalog.lyricsOf(trackId) ?: continue
-                        val syncVal = if (lyr.isSync) 1L else 0L
-                        stmt.clearBindings()
-                        stmt.bindLong(1, syncVal)
-                        stmt.bindString(2, trackId)
-                        stmt.bindString(3, trackId)
-                        stmt.bindLong(4, syncVal)
-                        updated += stmt.executeUpdateDelete()
-                    }
-                } finally {
-                    stmt.close()
-                }
-                db.setTransactionSuccessful()
-            } finally {
-                db.endTransaction()
-            }
-            if (updated > 0) {
-                Log.i(TAG, "AntiCensorCacheCleaner: enabled lyrics flags for $updated cached tracks in ${dbFile.name}")
-            }
-        } catch (e: Throwable) {
-            Log.e(TAG, "AntiCensorCacheCleaner: failed to update lyrics flags in ${dbFile.name}: ${e.message}")
-        } finally {
-            try {
-                db?.close()
-            } catch (_: Throwable) {
-            }
-        }
-    }
-
-    private fun hasColumn(db: SQLiteDatabase, tableName: String, colName: String): Boolean {
-        val c = db.rawQuery("PRAGMA table_info($tableName)", null)
-        return try {
-            while (c.moveToNext()) {
-                if (c.getString(1) == colName) return true
-            }
-            false
-        } finally {
-            c.close()
         }
     }
 
